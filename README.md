@@ -1,11 +1,11 @@
-# PDC Fixer 0.4.0
+# PDC Fixer 0.4.1
 
 PDC Fixer finds tempo-synced effects that run early because a plug-in ahead of them adds latency (a lookahead limiter, for example), and pulls them back in time by modulating their LFO offset or phase. It doesn't change the timing information Live sends to other plug-ins.
 
 ## Quick start
 
 1. Open a copy of your Live Set and keep Live’s Delay Compensation on.
-2. Drag `PDC Fixer 0.4.0.amxd` onto Main. Use one PDC Fixer per Set. Replace any earlier version.
+2. Drag `PDC Fixer 0.4.1.amxd` onto Main. Use one PDC Fixer per Set. Replace any earlier version.
 3. Wait for the first scan to finish before you export.
 4. Click the summary, or open **Needs attention** in the menu.
    * Green: corrected.

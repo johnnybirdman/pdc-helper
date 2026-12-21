@@ -99,7 +99,7 @@ function init() {
   if (initialized) return;
   L = new LiveAPI("live_set");
   if (!L || Number(L.id) === 0) return;
-  songId=String(L.id);selfId = String(new LiveAPI("this_device").id);
+  songId=String(L.id);thisDev=thisDev||new LiveAPI("this_device");selfId = String(thisDev.id);
   initialized = true;
   if (pendingRestore !== null) { restore(pendingRestore); pendingRestore = null; }
   scanTask = new Task(tick, this);
@@ -364,7 +364,7 @@ function cmd(name) {
       doLink(c && c.suggest && selParam === c.suggest.phaseIdx ? "accepted" : "manual");
     }
     else if (name === "unlink") doUnlink();
-    else if (name === "rescan") { rescanAsked = true; notice = { text: "Rescanning…", good: true, until: Date.now() + 120000 }; prevEarly = null; profiles = {}; profileKinds = {}; syncInfo = {}; kindInfo = {}; devCache = {}; lastView = ""; flash = ""; rescanSoon(); render(); }
+    else if (name === "rescan") { rescanAsked = true; notice = { text: "Rescanning…", good: true, until: Date.now() + 120000 }; prevEarly = null; profiles = {}; profileKinds = {}; Object.keys(syncInfo).forEach(dropInfo); kindInfo = {}; devCache = {}; lastView = ""; flash = ""; rescanSoon(); render(); }
     else if (name === "show") doShow();
   });
 }
@@ -600,8 +600,24 @@ let apis = {}, apiSeen = {};
 function apiFor(id) {
   id = String(id);
   apiSeen[id] = 1;
-  return apis[id] || (apis[id] = new LiveAPI("id " + id));
+  return apis[id] || (apis[id] = lapi(id));
 }
+// Never let a LiveAPI object be garbage-collected. Live keeps a collected object's path
+// watchers, and each one left behind is called (and logs an error) on every track insert or
+// delete: after a few bulk edits that stalled Live for tens of seconds, even with PDC Fixer
+// bypassed. Spare objects wait in a pool and are pointed at their next object with .id.
+let thisDev = null, finder = null, apiNew = 0;
+const freeApis = [], freeSet = new Set();
+function lapi(id) {
+  const a = freeApis.pop();
+  if (!a) { apiNew++; return new LiveAPI("id " + id); }
+  freeSet.delete(a);
+  const n = Number(id); a.id = isNaN(n) ? id : n;
+  return a;
+}
+function release(a) { if (a && a !== L && !freeSet.has(a)) { freeSet.add(a); freeApis.push(a); } }
+// one kept object for finding things by path (setting .path again leaves nothing behind)
+function find(path) { if (!finder) { apiNew++; finder = new LiveAPI("live_set"); } finder.path = path; return finder; }
 // a list property ("devices", "chains", "tracks" ...) comes back as id 3 id 7 ...: one request for the whole list
 function idsOf(api, prop) {
   const v = (apiCalls++,api.get(prop)), out = [];
@@ -683,7 +699,7 @@ function resolveRoutes(tracks,returns,master){
 function* gather() {
   sweepNo++;
   apiSeen = {};
-  const S = apiFor(new LiveAPI("live_set").id);
+  const S = apiFor(songId);
   readTransport(S);
   tempo = num((apiCalls++,S.get("tempo"))) || 120;
   const sn = num((apiCalls++,S.get("signature_numerator"))) || 4, sd = num((apiCalls++,S.get("signature_denominator"))) || 4;
@@ -755,7 +771,8 @@ function* gather() {
   // forget cached facts about devices that are gone
   const alive = {};
   all.forEach(c => { alive[c.id] = 1; });
-  [profiles, syncInfo, devCache].forEach(cache => Object.keys(cache).forEach(id => { if (!alive[id]) delete cache[id]; }));
+  Object.keys(syncInfo).forEach(id => { if (!alive[id]) dropInfo(id); });
+  [profiles, devCache].forEach(cache => Object.keys(cache).forEach(id => { if (!alive[id]) delete cache[id]; }));
 
   // which of Live's own devices are locked to the beat right now, read from their settings
   let ci = 0;
@@ -782,7 +799,7 @@ function* gather() {
     dlog("TEST " + c.devName + " cls=" + c.cls + " on=" + c.isOn + " own=" + c.ownLatency + " up=" + c.upstream + " why=" + c.syncWhy + " synced=" + c.synced +
       " prof=" + (c.prof && c.prof.kind) + " sw=" + (si ? si.sw.map(x => x.nm).join("/") : "-") + " amt=" + (si ? si.amt.length : "-"));
   });
-  Object.keys(apis).forEach(id => { if (!apiSeen[id]) delete apis[id]; });
+  Object.keys(apis).forEach(id => { if (!apiSeen[id]) { release(apis[id]); delete apis[id]; } });
   snap = { all, others, SR };
 }
 
@@ -1095,7 +1112,13 @@ const SYNC_ON = /^(sync|synced|triplet|dotted|16th|sixteenth|16th triplet|16th d
 const LFO_AMOUNT = /^lfo\s*>|<\s*mod$/i;          // Delay "LFO > Filter", Echo "Flt < Mod": routing amounts
 
 // a handle that follows the parameter itself, even if its device moves
-function paramApi(path) { return new LiveAPI("id " + new LiveAPI(path).id); }
+function paramApi(path) { return lapi(find(path).id); }
+// forget a device's parameter handles, giving them back to the pool
+function dropInfo(id) {
+  const si = syncInfo[id];
+  if (si) { si.sw.forEach(s => release(s.api)); si.amt.forEach(release); }
+  delete syncInfo[id];
+}
 
 // Every device of one kind (all Auto Filters, all Roars ...) has the same parameter list, so the
 // names are read once per kind, not once per device: in a Set with a thousand devices that's
@@ -1105,7 +1128,7 @@ function* syncInfoFor(c) {
   const cached = syncInfo[c.id];
   // Grouping can keep a device ID while replacing its parameter handles.
   if (cached && cached.n > 0 && cached.path === c.path) return cached;
-  if (cached) delete profiles[c.id];
+  if (cached) { delete profiles[c.id]; dropInfo(c.id); }
   // Count the parameters; don't ask for the list of them: in Live 12 that list takes
   // ~650 ms for a big device like EQ Eight and freezes Live while it's being made.
   const n = op("param count of " + c.devName + " (" + c.cls + ")", () => safeCount(c.path,"parameters"));
@@ -1144,7 +1167,7 @@ function* beatLock(c) {
     const s = info.sw.find(x => x.k === k);
     let raw;
     if (s) raw = num((apiCalls++,s.api.get("value")));
-    const PA = s ? s.api : new LiveAPI(info.pp(k));
+    const PA = s ? s.api : find(info.pp(k));
     if (!s) raw = num((apiCalls++,PA.get("value")));
     const key = k + ":" + raw;
     if (!(key in info.disp)) info.disp[key] = str((apiCalls++,PA.call("str_for_value", raw))).trim();
@@ -1697,7 +1720,8 @@ function trackNameOf(id) {
   if (!id) return "";
   const c = allOrder.find(x => x.trackId === id);
   if (c) return c.trackName;
-  try { return str((apiCalls++,new LiveAPI("id " + id).get("name"))); } catch (e) { return ""; }
+  const a = lapi(id);
+  try { return str((apiCalls++,a.get("name"))); } catch (e) { return ""; } finally { release(a); }
 }
 function helpView() {
   const h = HELP[helpPage - 1];

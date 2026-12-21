@@ -101,10 +101,11 @@ function resolve(path) {
 }
 let writes = 0; const viewCalls = [];
 global.LiveAPI = class {
-  constructor(p) { this._path = p === 'this_device' ? 'live_set master_track devices 0' : p; }
+  constructor(p) { global.apiMade = (global.apiMade || 0) + 1; this._path = p === 'this_device' ? 'live_set master_track devices 0' : p; }
   // like Live: an "id N" path works when the object is made, but setting .path to "id N" later is ignored
   set path(p) { if (!/^id /.test(String(p))) this._path = p; }
   get path() { return this._path; }
+  set id(v) { this._path = 'id ' + v; }   // like Live: .id = N points the object at another one
   get id() { const o = resolve(this.path); return o ? (o === set ? 'SONG' : (o.id || 1)) : 0; }
   getcount(c) { const o = resolve(this.path); if (c === 'return_tracks') return set.returns.length; return o && o[c] ? o[c].length : (c === 'sends' && o && o.__mixer ? o.__mixer.sends.length : 0); }
   get(k) {
@@ -148,7 +149,7 @@ function hostTick(bpm) {
 }
 const modCount = p => Object.values(slot).filter(s => s.id === p.id && s.val !== 0).length;
 
-eval(src + ';globalThis.api={nativeState,rawForDisplay,get reads(){return apiCalls},get graph(){return routeCache},peer,routingName,init,scan,tick,rescanSoon,get scanSlices(){return scanSlices},get sliceLongest(){return sliceLongest},active,restore,uiselect,uiaccept,uiauto,uifilter,uisort,uihelp,uishow,compare,cmd,selparam,setmode,setcycle,anything,get rows(){return rows},get links(){return links},get allOrder(){return allOrder},rowView,isFixed}');
+eval(src + ';globalThis.api={nativeState,rawForDisplay,get reads(){return apiCalls},get graph(){return routeCache},peer,routingName,init,scan,tick,rescanSoon,get scanSlices(){return scanSlices},get sliceLongest(){return sliceLongest},active,restore,uiselect,uiaccept,uiauto,uifilter,uisort,uihelp,uishow,compare,cmd,selparam,setmode,setcycle,anything,get rows(){return rows},get links(){return links},get allOrder(){return allOrder},rowView,isFixed,get apiNew(){return apiNew}}');
 const A = globalThis.api;
 check(A.routingName(['{"output_routing_type":{"display_name":"BenchBus","identifier":11}}'])==='BenchBus','Live 12 nested output');
 check(A.routingName(['{"input_routing_channel":{"display_name":"Pre FX","identifier":3}}'])==='Pre FX','Live 12 nested tap');
@@ -616,6 +617,27 @@ V.onidle(100, 40); V.onidleout(); V.ondrag(100, 20, 1);
   check(!afL.warn, 'overridden rate automation (not playing) clears the warning');
   afRate.automation_state = 0;
   set.tracks.pop(); for (let i = 0; i < 3; i++) A.scan();
+}
+console.log('LiveAPI objects are kept and reused, never dropped');
+{
+  // Live keeps a garbage-collected LiveAPI object's path watchers, so making objects and
+  // letting them go adds up: count every object made (in this test double, not the device)
+  for (let i = 0; i < 3; i++) A.scan();
+  const before = off(), n0 = global.apiMade;
+  for (let i = 0; i < 3; i++) A.scan();
+  check(global.apiMade === n0, 'an unchanged Set makes no new LiveAPI objects (' + (global.apiMade - n0) + ')');
+  // insert tracks at the top (every later path shifts), sweep, remove them, sweep
+  let k = 0;
+  const cycle = () => {
+    const extra = [0, 1, 2].map(() => ({ id: 'X' + (++k), name: 'Extra ' + k, group_track: ['id', 0], sends: [0],
+      devices: [dev('Lookahead', 'Limiter', 480), dev('Auto Pan', 'AutoPan2', 0, autoPan())] }));
+    set.tracks.unshift(...extra); for (let i = 0; i < 3; i++) A.scan();
+    set.tracks.splice(0, extra.length); for (let i = 0; i < 3; i++) A.scan();
+  };
+  cycle(); const n1 = global.apiMade;
+  cycle(); cycle(); cycle();
+  check(global.apiMade === n1, 'repeated inserts and deletes make no new objects (' + (n1 - n0) + ' the first time, then ' + (global.apiMade - n1) + ')');
+  check(Math.abs(off() - before) < 0.01, 'Auto Pan correction unchanged after the edits (' + off().toFixed(2) + ')');
 }
 // RC5 stress and cache invalidation. Use a fresh process via --stress.
 console.log(fails ? fails + ' FAILED' : 'all passed');

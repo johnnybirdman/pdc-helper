@@ -9,7 +9,7 @@ os.chdir(Path(__file__).parent)
 subprocess.run(['node','panels.js'],check=True)
 for n,t in [('r','Arial'),('b','Arial Bold'),('u','Arial Unicode')]:pm.registerFont(TTFont(n,'/System/Library/Fonts/Supplemental/'+t+'.ttf'))
 dest='../PDC Fixer Guide.pdf'
-c=Canvas(dest,pagesize=(800,650));c.setTitle('PDC Fixer 0.4.0 • A listening guide')
+c=Canvas(dest,pagesize=(800,650));c.setTitle('PDC Fixer 0.4.1 • A listening guide')
 white='#f7f8fa';green='#70dfae';amber='#ffc36a';blue='#89c8ff';dim='#bac2ce'
 def text(x,y,s,sz=13,col=white,font='r'):
  c.setFillColor(color(col));c.setFont(font,sz);c.drawString(x,650-y,s)
@@ -37,7 +37,7 @@ def panel(name):
  c.restoreState()
 def page(i,name,title,sub,blocks,note):
  c.setFillColor(color('#10161e'));c.rect(0,0,800,650,stroke=0,fill=1)
- text(48,36,'PDC FIXER     /     0.4.0                                             ABLETON LIVE     /     MAX FOR LIVE',11,green,'b')
+ text(48,36,'PDC FIXER     /     0.4.1                                             ABLETON LIVE     /     MAX FOR LIVE',11,green,'b')
  text(711,36,'0%d / 05'%i,11,dim,'b')
  text(48,75,title,28,white,'b');text(48,101,sub,14,dim)
  panel(name)
@@ -80,7 +80,7 @@ page(4,'menu','Trace a route in a large Set','Check which track adds the delay b
 ('Before exporting','Compare a short render with playback. Check tempo changes, jumps, loops and the first bar. Feedback, hidden sidechains, low-latency monitoring and unreported plug-in delays can defeat an estimate.')],
 'When reporting a problem, include the Live version, plug-in format, routing, tempo and a short audio example.')
 c.setFillColor(color('#10161e'));c.rect(0,0,800,650,stroke=0,fill=1)
-text(48,36,'PDC FIXER     /     0.4.0                                             ABLETON LIVE     /     MAX FOR LIVE',11,green,'b')
+text(48,36,'PDC FIXER     /     0.4.1                                             ABLETON LIVE     /     MAX FOR LIVE',11,green,'b')
 text(711,36,'05 / 05',11,dim,'b')
 text(48,78,'Check the beat where the tempo changes',27,white,'b')
 text(48,107,'Offline timing measurements in Live 13.0b32 on Mac, with 10 ms of lookahead.',14,dim)

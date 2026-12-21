@@ -6,7 +6,7 @@ assert.equal(Object.keys(B).length,p.boxes.length);
 for(const {patchline:{source:[a,i],destination:[b,j]}} of p.lines){
  assert(i<B[a].numoutlets,a);assert(j<B[b].numinlets,b);
 }
-new vm.Script(B.view.textfile.text);assert(B.view.textfile.text.includes('0.4.0'));
+new vm.Script(B.view.textfile.text);const VER=fs.readFileSync(require('path').join(__dirname,'../src/VERSION'),'utf8').trim();assert(B.view.textfile.text.includes('"'+VER+'"'),'device version is not '+VER);
 const run=()=>{
 const path="live_set tracks 0 devices 1",props={
 1:{tempo:120,signature_numerator:4,signature_denominator:4,tracks:["id",2],return_tracks:[],master_track:["id",3]},

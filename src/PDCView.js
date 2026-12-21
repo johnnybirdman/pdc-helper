@@ -1,4 +1,4 @@
-const VERSION = "0.4.0";
+const VERSION = "0.4.1";
 const DIAG = false;
 // PDC Fixer — panel (v8ui). Draws the device list and the side panel from the
 // model PDCFixer.js sends ("model <uri-encoded JSON>") and sends clicks back:

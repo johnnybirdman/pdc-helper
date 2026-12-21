@@ -2,6 +2,10 @@
 
 All notable changes to PDC Fixer. Newest first. Version numbers follow MAJOR.MINOR.PATCH; while the version is below 1.0, PDC Fixer is still early and things may change between releases.
 
+## 0.4.1 (2026-12-21)
+
+* **No more long freezes after big track edits.** Duplicating or deleting many tracks at once could freeze Live for 10–30 seconds with PDC Fixer in the Set, even bypassed, and it got worse the longer the Set was open. PDC Fixer now reuses its connections to Live instead of leaving old ones behind. In a 33-track test Set, duplicating 26 tracks went from 13.9 s to 8.9 s (8.0 s without PDC Fixer).
+
 ## 0.4.0 (2026-12-21)
 
 ### Timing
