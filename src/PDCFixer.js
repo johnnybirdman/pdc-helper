@@ -1,0 +1,1770 @@
+// PDC Fixer — finds tempo-synced devices that run early because of plug-in
+// latency upstream of them, and keeps them in time by offsetting a phase /
+// offset / delay parameter. Runs in a v8.codebox in a Max for Live audio
+// effect (Max 9 / Live 12+). The panel is drawn by PDCView.js (v8ui).
+//
+// Corrections are applied as parameter *modulation* (live.modulate~), not by
+// moving knobs: the knob keeps the user's value, automation still works, and
+// when PDC Fixer is turned off or deleted the correction simply disappears.
+//
+// 1. Every 1.5 s it walks the Set (tracks, racks, groups, returns, Main) and
+//    works out how much latency sits upstream of every device: that is how
+//    early its tempo-synced LFO / sequencer runs against the audio.
+// 2. Auto-link: devices it knows (Auto Pan, Auto Filter, Shifter) are linked
+//    to their LFO Offset automatically, with the cycle length read from the
+//    device's own rate. Unknown plug-ins get a best-guess suggestion that the
+//    user accepts with one click (a wrong guess would change the sound).
+// 3. Linked parameters follow latency, tempo and rate changes. Parameters
+//    mapped to a macro are left alone. Only one PDC Fixer per Set is active.
+//
+// Inlet: bang/init, active, sr, restore, uiselect, uiaccept, uiauto, uishow,
+//        uifilter, uisort, uihelp, compare, cmd (link|unlink|rescan|show),
+//        selparam, setmode, setcycle
+// Outlets: 0 view (v8ui), 1 parameter menu, 2 storage (pattr),
+//          3 mode menu, 4 cycle menu, 5 thispatcher (show/hide the menus),
+//          6 modulation slots: "<slot> id <n>" / "<slot> val <-1..1>"
+
+inlets = 1;
+outlets = 8;
+
+const OUT_VIEW = 0, OUT_PMENU = 1, OUT_STORE = 2, OUT_MODE = 3, OUT_CYCLE = 4, OUT_PATCHER = 5, OUT_MOD = 6;
+const MOD_SLOTS = 32;
+const SCAN_INTERVAL_MS = 1500;   // pause between sweeps
+const TICK_MS = 10;              // the timer's tick
+const SLICE_EVERY_MS = 25;       // one slice per 25 ms once a list is showing
+const FIRST_SLICE_EVERY_MS = 15; // a little more often during the first read
+const SLICE_MS = 3;              // how long one slice may read the Set
+const MODES = [
+  { label: "Delay ms +", unit: "ms", sign: 1 },
+  { label: "Delay ms −", unit: "ms", sign: -1 },
+  { label: "Phase ° +", unit: "deg", sign: 1 },
+  { label: "Phase ° −", unit: "deg", sign: -1 },
+  { label: "Phase % +", unit: "pct", sign: 1 },
+  { label: "Phase % −", unit: "pct", sign: -1 },
+];
+// cycle menu: index 0 = read from the device, then fixed lengths in beats
+const CYCLES = [0.25, 0.5, 1, 2, 4, 8, 16, 1/6,1/3,2/3,4/3,0.375,0.75,1.5,3,0.125,0.0625];
+const CYCLE_LABELS = ["1/16", "1/8", "1/4", "1/2", "1 bar", "2 bars", "4 bars","1/16T", "1/8T", "1/4T", "1/2T", "1/16 D", "1/8 D", "1/4 D", "1/2 D", "1/32", "1/64"];
+const CYCLE_AUTO = -1;
+
+let L = null;
+let initialized = false;
+let isActive = true;
+let sampleRate = 0;
+let tempo = 120;
+let barBeats = 4;
+let selfId = "",songId="";
+// views: the first four keep their numbers so filters saved in older Sets still work
+const F_SYNCED = 0, F_EARLY = 1, F_ALL = 2, F_SOURCES = 3, F_ATTN = 4, F_FIXED = 5, F_TRACK = 6, F_LAST = 6;
+let filterMode = 0;
+let sortMode = 0;           // 0 Set order, 1 most early first
+let helpPage = 0;           // 0 closed, 1..HELP.length a help page in the side panel
+let counts = {};            // view -> number of rows it would show
+let stOf = {};              // device path -> row status of the last sweep
+let prevEarly = null, prevAttn = null;   // ids from the last sweep, for "now early" notices
+let newAt = {};             // device id -> when it started needing attention
+let notice = null;          // { text, good, until }
+const NOTICE_MS = 8000, NEW_MS = 10000;
+let comparing = null;       // { l, temp } while Compare is held
+let compareSince = 0;
+let selTrackId = "", lastTrackPoll = 0;
+let rescanAsked = false;    // ↻ was pressed: confirm when the new read is done
+let autoOn = true;
+let ignore = [], ignoredIds={}, preset=null, choice=null, menuIds=[], draft={}, lastFast=0, cursor=0, peers={}, lastPing=0;            // devices the user unlinked: auto-link leaves them alone
+let rows = [];
+let allCands = [];
+let selected = null;        // { path, devName, trackName }
+let selParam = -1;
+let selMode = 3;
+let selCycle = CYCLE_AUTO;
+let links = [];
+let lastSaved = "";
+let lastView = "";
+let pendingRestore = null;
+let scanTask = null;
+let scanMs = 0, scanPeak = 0, scanSlices = 0;   // reading time of the last sweep (all slices), decaying peak, slice count
+let scanning = false;
+let flash = "";             // one-off message for the side panel
+let profiles = {};          // device id -> { n, prof }
+let menusShown = null;
+let slots = [];             // slot -> { owner, pid, val } (what each live.modulate~ is doing)
+let otherFixer = "";        // another active PDC Fixer, if any
+let allOrder = [];
+
+// ---------------------------------------------------------------- messages
+
+function bang() { init(); }
+
+function init() {
+  if (initialized) return;
+  L = new LiveAPI("live_set");
+  if (!L || Number(L.id) === 0) return;
+  songId=String(L.id);selfId = String(new LiveAPI("this_device").id);
+  initialized = true;
+  if (pendingRestore !== null) { restore(pendingRestore); pendingRestore = null; }
+  scanTask = new Task(tick, this);
+  scanTask.interval = TICK_MS;
+  scanTask.repeat();
+  rescanSoon();
+  render();
+}
+
+function active(v) {
+  const on = Number(v) !== 0;
+  if (on === isActive) return;
+  isActive = on; rescanSoon();
+  if (!initialized) return;
+  outlet(7,["peer",Number(selfId),isActive?1:0]); if (!isActive) {endCompare();restoreAllLinks();}
+  refresh();
+}
+
+function sr(v) { const s = Number(v); if (s > 1000 && s!==sampleRate) {sampleRate=s;if(initialized)rescanSoon();} }
+
+function restore(s) {
+  s = String(s);
+  if (s === lastSaved) return;
+  if (!initialized) { pendingRestore = s; return; }
+  try {
+    const d = JSON.parse(decodeURIComponent(s));
+    endCompare();
+    restoreAllLinks();          // release the current links' modulation before replacing them
+    if (Array.isArray(d)) { links = d; }                 // version 1: just the links
+    else if (d && typeof d === "object") {
+      links = Array.isArray(d.links) ? d.links : [];
+      autoOn = d.auto !== 0 && d.auto !== false;
+      ignore = Array.isArray(d.ignore) ? d.ignore : []; ignoredIds={}; preset=d.preset||null;
+      filterMode = clampInt(d.filter || 0, 0, F_LAST);
+      sortMode = d.sort ? 1 : 0;
+    }
+    links.forEach(l => { if (l.cycle === undefined) l.cycle = 4; if (!l.origin) l.origin = "manual"; });
+    lastSaved = s;
+  } catch (e) { post("PDC Fixer: could not restore links\n"); }
+  refresh();
+}
+
+function uiselect(i) {
+  guard("select", () => {
+    i = Number(i);
+    if (i < 0 || !rows[i]) { endCompare(); selected = null; flash = ""; refresh(); lastView = ""; render(); return; }
+    selectRow(i);
+  });
+}
+// double-click a row: select it and show it in Live
+function uishow(i) { guard("show", () => { if (rows[Number(i)]) { selectRow(Number(i)); doShow(); } }); }
+function uiaccept(i) {
+  guard("accept", () => {
+    selectRow(Number(i));
+    const c = rows[Number(i)];
+    if (c && c.suggest && !representative(c.path)) {
+      selParam = c.suggest.phaseIdx; selMode = modeFor(c.suggest); selCycle = c.suggest.rate ? CYCLE_AUTO : 4;
+      doLink("accepted");
+    }
+  });
+}
+function uiauto() {
+  guard("auto", () => {
+    autoOn = !autoOn;
+    if (!autoOn) {
+      links.filter(l => l.origin === "auto").forEach(l => restoreLink(l));
+      links = links.filter(l => l.origin !== "auto");
+      flash = "Auto-link off. Automatic corrections removed.";
+    } else { flash = "Auto-link on."; ignore = []; ignoredIds={}; }
+    saveLinks(); refresh();
+  });
+}
+function uifilter(i) {
+  endCompare();
+  filterMode = arguments.length ? clampInt(i, 0, F_LAST) : (filterMode + 1) % 4;
+  flash = ""; helpPage = 0;
+  if (filterMode === F_TRACK) pollTrack(true);
+  // keep the selected device (and its buttons) if it's in the new view too
+  if (selected) {
+    const c = allCands.find(x => x.path === selected.path);
+    if (!c || filterMode === F_SOURCES || !inView(c, filterMode)) selected = null;
+  }
+  saveLinks(true); refresh();
+}
+function uisort() { sortMode = sortMode ? 0 : 1; saveLinks(true); refresh(); }
+// help pages in the side panel: uihelp toggles, uihelp n opens page n (0 closes)
+function uihelp(n) {
+  endCompare();
+  helpPage = arguments.length ? clampInt(n, 0, HELP.length) : (helpPage ? 0 : 1);
+  if (helpPage) selected = null;
+  lastView = ""; render();
+}
+
+// Compare (hold): on a linked device, take its correction off while held; on a device
+// that isn't linked yet, try the chosen knob while held. Let go to go back.
+function compare(on) {
+  guard("compare", () => {
+    if (Number(on)) {
+      endCompare();
+      if (!selected || !isActive || otherFixer) return;
+      const c = allCands.find(x => x.path === selected.path);
+      if (!c) return;
+      let l = linkFor(c.path), temp = false;
+      if (!l) {
+        if (selParam < 0) { flash = "Choose a parameter first."; lastView = ""; render(); return; }
+        const ppath = c.path + " parameters " + selParam;
+        if (blockedReason(ppath)) return;
+        const prof = c.prof;
+        const rate = draft.rate || (selCycle === CYCLE_AUTO && prof && prof.rate && prof.phaseIdx === selParam) ? prof.rate : null;
+        l = { path: c.path, paramIdx: selParam, mode: selMode, cycle: (selCycle === CYCLE_AUTO && !rate) ? 4 : selCycle, rate,
+              cand: c, correctionMs: c.upstream / (snap ? snap.SR : 48000) * 1000, lastDelta: 0 };
+        Object.assign(l,draft);
+        if(!validMenu(c,selParam)||!capture(l,c))return;
+        temp = true;
+        applyLink(l);
+      } else slotFree(l);
+      comparing = { l, temp };
+      compareSince = Date.now();
+    } else endCompare();
+    lastView = ""; render();
+  });
+}
+function endCompare() {
+  if (!comparing) return;
+  const { l, temp } = comparing;
+  comparing = null;
+  if (temp) slotFree(l);
+  else if (links.indexOf(l) >= 0 && !l.missing && isActive && !otherFixer && l.cand && l.cand.isOn) applyLink(l);
+}
+
+// the track selected in Live, for the "This track" view
+// (followed all the time, so the view is ready when you switch to it; one kept LiveAPI object, read every 300 ms)
+let trackApi = null;
+function pollTrack(force) {
+  if (!force && Date.now() - lastTrackPoll < 300) return;
+  lastTrackPoll = Date.now();
+  let id = "";
+  try {
+    if (!trackApi) trackApi = new LiveAPI("live_set view selected_track");
+    else trackApi.path = "live_set view selected_track";
+    id = String(trackApi.id);
+  } catch (e) {}
+  // Selecting PDC Fixer's own track to look at it mustn't change the view: keep the last other track
+  if (!snap) return;                                   // not until we know which track we're on
+  const me = allOrder.find(c => c.id === selfId);
+  if (me && selTrackId === me.trackId) selTrackId = "";
+  if (!id || id === "0" || (me && id === me.trackId)) return;
+  if (id !== selTrackId) { selTrackId = id; if (!force && filterMode === F_TRACK) refresh(); }
+}
+
+let entered=0, picking=false;
+function amount(v){entered=Number(v);}
+function action(i){
+ guard("options",()=>{
+  const c=selected&&allCands.find(o=>o.id===selected.id);
+  if(!c||!validDevice(c))return;
+  endCompare();
+  const l=linkFor(c.path), a=l||draft;
+  flash="";
+  picking=false;
+  switch(Number(i)){
+   case 0:return;
+   case 1:
+    if(selParam<0){flash="Choose a target first.";break;}
+    picking=true;flash="Choose the rate in the parameter menu.";break;
+   case 2:case 3:case 4:
+    if(!(entered>0&&Number.isFinite(entered))){flash="Enter a positive number beside Options.";break;}
+    if(i==4)a.period=entered;
+    else{a.customMs=i==3?entered:0;a.customBeats=i==2?entered:0;}
+    flash="Set "+entered+[" beats"," ms"," per cycle"][i-2];break;
+   case 5:
+    if(!l){flash="Select a linked knob to save.";break;}
+    preset={fp:l.fp,paramIdx:l.paramIdx,paramName:l.paramName,rate:l.rate,mode:l.mode,cycle:l.cycle,period:l.period,customBeats:l.customBeats,customMs:l.customMs};
+    flash="Profile saved in this Set.";break;
+   case 6:{
+    if(!preset){flash="Save a profile first.";break;}
+    const copy={...preset,path:c.path,trackName:c.trackName,devName:c.devName,origin:"manual"};
+    const f=identity(copy,c);
+    if(!f||f.fp!==preset.fp||!validMenu(c,copy.paramIdx)){flash="Profile mismatch. Check parameters.";break;}
+    if(links.some(x=>x.path===c.path&&x.paramIdx===copy.paramIdx)){flash="Already linked.";break;}
+    if(capture(copy,c)){links.push(copy);syncMenus(copy);delete ignoredIds[c.id];ignore=ignore.filter(k=>k!==keyOf(c));flash="Profile applied. Verify by ear.";}
+    break;
+   }
+   case 7:
+    for(const x of links.filter(x=>x.path===c.path))restoreLink(x);
+    links=links.filter(x=>x.path!==c.path);
+    ignoredIds[c.id]=true;ignore=allCands.filter(x=>ignoredIds[x.id]).map(keyOf);
+    draft={};flash="Ignored. All links on this device removed.";break;
+   case 8:
+    delete ignoredIds[c.id];ignore=ignore.filter(k=>k!==keyOf(c));flash="Enabled.";break;
+   case 9:
+    a.period=a.customBeats=a.customMs=0;flash="Custom timing cleared.";break;
+   case 10:{
+    const group=links.filter(x=>x.path===c.path);
+    if(group.length)syncMenus(group[(group.indexOf(l)+1)%group.length]);
+    else flash="No linked knobs.";
+    break;
+   }
+   case 12:{
+    const issues=links.filter(x=>x.missing||x.note&&x.note!=="free"&&x.note!=="off").length;
+    const uncertain=new Set(allCands.filter(x=>x.routeIssue).map(x=>x.trackId)).size;
+    const n=slots.filter(x=>x&&x.owner).length;
+    flash=(!isActive||otherFixer||scanErr||snapBad||comparing?"Paused or incomplete · ":"Last scan · ")+n+"/32 active · "+issues+" link issues · "+uncertain+" uncertain tracks. Verify audio.";
+    break;
+   }
+   case 11:flash="Estimated path · "+fmtMs(c.upstream/(sampleRate||48000)*1000)+" · "+(aheadNames(c)||"no sources");break;
+  }
+  if(l && [2,3,4,9].includes(Number(i)))l.origin="manual";
+  saveLinks();refresh();
+ });
+}
+function chooseRate(i){
+ picking=false;
+ const c=selected&&allCands.find(x=>x.id===selected.id);
+ outlet(OUT_PMENU,["set",Math.max(0,selParam)]);
+ if(!c || !validMenu(c,i)||!validMenu(c,selParam)||i===selParam){flash="Choose a different rate control.";render();return;}
+ const rate={type:"param",idx:i};
+ if(!(rateBeats(c.path,rate)>0)){flash="Rate must display a division or bars.";render();return;}
+ const l=linkFor(c.path),a=l||draft;
+ if(l){
+  const old=identity(l,c);
+  if(!old||old.fp!==l.fp||old.ids!==l.runtime&&l.runtime){flash="Controls changed. Unlink first.";render();return;}
+  const trial={...l,rate};
+  if(!capture(trial,c))return;
+  l.fp=trial.fp;l.runtime=trial.runtime;l.origin="manual";
+ }
+ a.rate=rate;a.customMs=a.customBeats=0;selCycle=-1;
+ if(l)l.cycle=-1;
+ outlet(OUT_CYCLE,["set",0]);flash="Rate · "+menuIds[i][1];saveLinks();refresh();
+}
+
+function selparam(i) {
+  if(picking){chooseRate(Number(i));return;}
+  selParam=Number(i); flash=""; draft={};
+  choice=selected && links.find(l=>l.path===selected.path && l.paramIdx===selParam);
+  if(choice) syncMenus(choice);
+  else if(selected) {selCycle=4;outlet(OUT_CYCLE,["set",5]);}
+  render();
+}
+function syncMenus(l){
+  choice=l;selParam=l.paramIdx;selMode=l.mode;selCycle=l.cycle;
+  outlet(OUT_PMENU,["set",selParam]);outlet(OUT_MODE,["set",selMode]);outlet(OUT_CYCLE,["set",selCycle+1]);
+}
+function setmode(i) {
+  selMode = clampInt(i, 0, MODES.length - 1);
+  const l = selected && linkFor(selected.path);
+  if (l && l.mode !== selMode) { l.mode = selMode; if (l.origin === "auto") l.origin = "manual"; saveLinks(); refresh(); }
+}
+function setcycle(i) {
+  const n = clampInt(i, 0, CYCLES.length);
+  draft.customMs=draft.customBeats=0; selCycle = n === 0 ? CYCLE_AUTO : n - 1;
+  const l = selected && linkFor(selected.path);
+  if (l) { l.customMs=l.customBeats=0; l.cycle = selCycle; if (l.origin === "auto") l.origin = "manual"; saveLinks(); refresh(); }
+}
+
+function cmd(name) {
+  name = String(name);
+  guard(name, () => {
+    if (name === "link") {
+      // "Link it" on a possible fix: remember it was a suggestion, so the panel keeps saying so
+      const c = selected && allCands.find(x => x.path === selected.path);
+      doLink(c && c.suggest && selParam === c.suggest.phaseIdx ? "accepted" : "manual");
+    }
+    else if (name === "unlink") doUnlink();
+    else if (name === "rescan") { rescanAsked = true; notice = { text: "Rescanning…", good: true, until: Date.now() + 120000 }; prevEarly = null; profiles = {}; profileKinds = {}; syncInfo = {}; kindInfo = {}; devCache = {}; lastView = ""; flash = ""; rescanSoon(); render(); }
+    else if (name === "show") doShow();
+  });
+}
+
+function notifydeleted() {
+  try { if (initialized) {outlet(7,["peer",Number(selfId),0]);isActive=false;endCompare();restoreAllLinks();} } catch (e) {}
+  if (scanTask) scanTask.cancel();
+}
+
+function anything() { flash = "Unknown message: " + messagename; lastView = ""; render(); }
+
+// ---------------------------------------------------------------- selection & linking
+
+function selectRow(i) {
+  const c = rows[i];
+  if (!c) return;
+  if (!(selected && selected.path === c.path)) endCompare();
+  flash = ""; helpPage = 0;
+  picking=false;choice=null; draft={}; menuIds=[]; selected = { id:c.id, path: c.path, devName: c.devName, trackName: c.trackName };
+  outlet(OUT_PMENU, "clear");
+  const n = safeCount(c.path, "parameters");
+  for (let k = 0; k < n; k++) {
+    L.path = c.path + " parameters " + k;
+    menuIds.push([Number(L.id),str((apiCalls++,L.get("name")))]); outlet(OUT_PMENU, ["append", str((apiCalls++,L.get("name")))]);
+  }
+  if (n === 0) outlet(OUT_PMENU, ["append", "(no parameters exposed)"]);
+  const l = representative(c.path);
+  const prof = c.prof;
+  if (l) { choice=l; selParam = l.paramIdx; selMode = l.mode; selCycle = l.cycle; }
+  else if (prof && prof.phaseIdx >= 0) { selParam = prof.phaseIdx; selMode = modeFor(prof); selCycle = prof.rate ? CYCLE_AUTO : 4; }
+  else { selParam = -1; selMode = 3; selCycle = 4; }
+  outlet(OUT_PMENU, ["set", Math.max(selParam, 0)]);
+  outlet(OUT_MODE, ["set", selMode]);
+  outlet(OUT_CYCLE, ["set", selCycle === CYCLE_AUTO ? 0 : selCycle + 1]);
+  lastView = "";
+  render();
+}
+
+const lomId = v => (isNaN(Number(v)) ? v : Number(v));
+
+// select the device in Live and bring up its track's device view
+function doShow() {
+  if (!selected) return;
+  const c = allOrder.find(x => x.path === selected.path);
+  if (!c) { flash = "This device is gone."; lastView = ""; render(); return; }
+  const tpath = c.path.replace(/ devices \d+.*$/, "");
+  try {
+    L.path = tpath;
+    const tid = L.id;
+    L.path = "live_set view";
+    if (/^live_set (tracks|return_tracks) \d+$|^live_set master_track$/.test(tpath)) L.set("selected_track", "id", lomId(tid));
+    L.call("select_device", "id", lomId(c.id));
+    L.path = "live_app view";
+    (apiCalls++,L.call("show_view", "Detail"));
+    (apiCalls++,L.call("show_view", "Detail/DeviceChain"));
+  } catch (e) { flash = "Couldn't show it: " + e; lastView = ""; render(); }
+}
+
+function doLink(origin) {
+  endCompare();
+  if (!initialized || !selected) { flash = "Click a device in the list first."; lastView = ""; render(); return; }
+  if (selParam < 0) { flash = "Choose the parameter that shifts its timing (phase, offset or delay)."; lastView = ""; render(); return; }
+  const ppath = selected.path + " parameters " + selParam;
+  L.path = ppath;
+  if (Number(L.id) === 0) { flash = "That parameter no longer exists."; lastView = ""; render(); return; }
+  const block = blockedReason(ppath);
+  if (block) { flash = "Can't link: that parameter is " + block + "."; lastView = ""; render(); return; }
+  const old = linkFor(selected.path); if(!validMenu(selected,selParam)){flash="Select the row again. Controls changed.";render();return;}
+  if(old) return;
+  L.path = ppath;
+  const base = displayOf(ppath, num((apiCalls++,L.get("value"))));
+  if (isNaN(base)) { flash = "That parameter doesn't show a number. Pick a phase, offset or delay parameter."; lastView = ""; render(); return; }
+  const c = allCands.find(x => x.path === selected.path);
+  const prof = c && c.prof;
+  const rate = draft.rate || (selCycle === CYCLE_AUTO && prof && prof.rate && prof.phaseIdx === selParam) ? prof.rate : null;
+  L.path = ppath;
+  const added={
+    path: selected.path, devName: selected.devName, trackName: selected.trackName,
+    paramIdx: selParam, paramName: str((apiCalls++,L.get("name"))),
+    mode: selMode, cycle: (selCycle === CYCLE_AUTO && !rate) ? 4 : selCycle, rate,
+    lastDelta: 0, origin, did:selected.id,
+  };
+  Object.assign(added,draft);
+  if(!capture(added,c)){flash="Check the device and rate. Reselect row.";render();return;}
+  links.push(added);choice=added;draft={}; delete ignoredIds[selected.id];
+  ignore = ignore.filter(k => k !== keyOf(selected));
+  flash = "";
+  saveLinks();
+  lastView = "";
+  refresh();
+}
+
+function doUnlink() {
+  if (!selected) return;
+  endCompare();
+  const l = linkFor(selected.path);
+  if (!l) return;
+  restoreLink(l);
+  links = links.filter(x => x !== l);
+  if(!representative(selected.path))ignoredIds[selected.id]=true; ignore=allCands.filter(c=>ignoredIds[c.id]).map(keyOf); choice=null;
+  flash = "Unlinked. Correction removed" + (autoOn ? "; auto-link will leave this device alone." : ".");
+  saveLinks();
+  lastView = "";
+  refresh();
+}
+
+function keyOf(o) { return JSON.stringify([o.path,o.trackName,o.devName]); }
+function modeFor(prof) {
+  if (prof.unit === "ms") return 0;
+  if (prof.unit === "pct") return prof.sign > 0 ? 4 : 5;
+  return prof.sign > 0 ? 2 : 3;
+}
+
+// ---------------------------------------------------------------- scanning
+
+// ---------------------------------------------------------------- scanning
+// Reading the Set goes through Live's interface thread, so a big Set read in one go
+// would freeze Live's screen. A sweep is therefore read in slices of SLICE_MS,
+// one slice every TICK_MS; the list and the corrections update when a sweep completes.
+let sweep = null, sweepWork = 0, sweepSlices = 0, sweepLongest = 0, nextSweepAt = 0;
+let sliceLongest = 0;
+let firstDone = false;
+let slowStep = { ms: 0, where: "" };
+const DIAG_STEPS = false;      // test builds only: slowest step + a log file
+let scanErr = "", progress = "", lastProgressDraw = 0;        // longest single slice of the last sweep (diagnostics)
+
+let lastSliceAt = 0, lastLogAt = 0, sentRows = [];
+let curOp = "";
+function op(label, f) {                       // test builds: time one Live call
+  if (!DIAG_STEPS) return f();
+  const t = Date.now(); const r = f(); const dt = Date.now() - t;
+  if (dt > 40) dlog("SLOW " + dt + " ms " + label);
+  return r;
+}
+function dlog(msg) {
+  if (!DIAG_STEPS) return;
+  try {
+    const f = new File("/private/tmp/pdcfixer-diag.txt", "write");
+    if (f.isopen) { f.position = f.eof; f.writeline(new Date().toISOString() + " " + msg); f.close(); }
+  } catch (e) {}
+}
+let apiCalls=0,scanStartCalls=0,scanReads=0,scanStartTime=0,scanWall=0,peakTick=0;
+let routeKey="",routeCache=null,routeIssues=[],dirtyCount=0;
+function tick() {
+  const tickStart=Date.now();
+  try { tickInner(); }
+  catch (e) { dlog("tick error: " + e + " " + (e && e.stack)); post("PDC Fixer tick error: " + e + "\n"); }
+  peakTick=Math.max(peakTick,Date.now()-tickStart);
+  if (Date.now() - lastLogAt > 1000) {
+    lastLogAt = Date.now();
+    dlog("progress=" + progress + " work=" + sweepWork + " slices=" + sweepSlices + " longest=" + sweepLongest + " snap=" + !!snap + " sweep=" + !!sweep + " slow=" + slowStep.ms + "@" + slowStep.where + " err=" + scanErr);
+  }
+}
+function tickInner() {
+  if (!initialized) return;
+  if(!isActive)return;
+  pollTrack(false); fastUpdate();
+  // Compare is a hold: if the release never arrives, let go after 15 s
+  if (comparing && Date.now() - compareSince > 15000) { endCompare(); lastView = ""; render(); }
+  if (notice && Date.now() > notice.until) { notice = null; lastView = ""; render(); }
+  if (Date.now() - lastSliceAt < (snap ? SLICE_EVERY_MS : FIRST_SLICE_EVERY_MS)) return;
+  lastSliceAt = Date.now();
+  if (!sweep) {
+    if (Date.now() < nextSweepAt) return;
+    scanStartCalls=apiCalls; scanStartTime=Date.now(); sweep = backgroundScan(); sweepWork = 0; sweepSlices = 0; sweepLongest = 0;
+  }
+  const t0 = Date.now();
+  let done = false;
+  try {
+    do {
+      const s0 = Date.now(), where = progress;
+      done = sweep.next().done;
+      if (DIAG_STEPS && Date.now() - s0 > slowStep.ms) slowStep = { ms: Date.now() - s0, where: where + "→" + progress };
+    } while (!done && Date.now() - t0 < SLICE_MS);
+  } catch (e) {
+    post("PDC Fixer scan error: " + e + (e && e.stack ? "\n" + e.stack : "") + "\n");
+    dlog("scan error at " + progress + ": " + e + " " + (e && e.stack));
+    scanErr = String(e && e.message || e) + (e && e.lineNumber ? " (line " + e.lineNumber + ")" : "");
+    finishing=false;snapBad=true;restoreAllLinks();sweep = null; nextSweepAt = Date.now() + SCAN_INTERVAL_MS;
+    render();
+    return;
+  }
+  const dt = Date.now() - t0;
+  sweepWork += dt; sweepSlices++; sweepLongest = Math.max(sweepLongest, dt);
+  // while the first list isn't there yet, show how far reading has got
+  if (!snap && !done && Date.now() - lastProgressDraw > 400) {
+    lastProgressDraw = Date.now();
+    scanMs = sweepWork; scanSlices = sweepSlices; sliceLongest = sweepLongest;
+    render();
+  }
+  if (done) {
+    sweep = null;
+    scanMs = sweepWork; sliceLongest = sweepLongest; scanSlices = sweepSlices;
+    scanPeak = Math.max(scanPeak * 0.9, scanMs);
+    // in a very big Set, pause longer between sweeps so reading never takes more than ~1/5 of the time
+    // (the first sweep also reads every device's parameter names once, so it doesn't count)
+    nextSweepAt = Date.now() + (firstDone ? Math.max(SCAN_INTERVAL_MS, 4 * sweepWork) : SCAN_INTERVAL_MS);
+    firstDone = true;
+    scanErr = ""; progress = "";
+    scanReads=apiCalls-scanStartCalls; scanWall=Date.now()-scanStartTime;
+    render();
+  }
+}
+let finishing=false;
+function* backgroundScan(){
+  yield* gather();
+  finishing=true;
+  try { yield* finishSteps(); } finally {finishing=false;}
+}
+
+// start a new sweep at the next tick (dropping one in progress)
+function rescanSoon() { finishing=false; sweep = null; nextSweepAt = 0; }
+
+// a complete sweep right now, in one go (first load of the test harness, ↻)
+function scan() {
+  if (!initialized) return;
+  sweep = null;
+  const t0 = Date.now();
+  try { const g = gather(); while (!g.next().done) {} scanErr = ""; progress = ""; finish(); }
+  catch (e) { post("PDC Fixer scan error: " + e + "\n"); }
+  scanMs = Date.now() - t0; sliceLongest = scanMs; scanSlices = 1;
+  nextSweepAt = Date.now() + SCAN_INTERVAL_MS;
+}
+
+// rebuild the list and re-apply corrections from the last sweep, without reading the Set again
+function refresh() { if (initialized && snap) finish(); }
+
+let snap = null;              // the last completed sweep: { all, others, SR }
+
+// One LiveAPI object per Live object, kept between sweeps. Reading through a kept object
+// is one request to Live; finding an object by its path again costs two or three more.
+let apis = {}, apiSeen = {};
+function apiFor(id) {
+  id = String(id);
+  apiSeen[id] = 1;
+  return apis[id] || (apis[id] = new LiveAPI("id " + id));
+}
+// a list property ("devices", "chains", "tracks" ...) comes back as id 3 id 7 ...: one request for the whole list
+function idsOf(api, prop) {
+  const v = (apiCalls++,api.get(prop)), out = [];
+  if (Array.isArray(v)) for (let i = 0; i + 1 < v.length; i += 2) if (String(v[i]) === "id" && String(v[i + 1]) !== "0") out.push(String(v[i + 1]));
+  return out;
+}
+let sweepNo = 0;
+const NAME_EVERY = 4;          // names are re-read every 4th sweep (they only change on rename)
+
+function resolveRoutes(tracks,returns,master){
+ const all=tracks.concat(returns,[master]), names=new Map(),byId=new Map();
+ for(const t of all){
+  t.edges=[];t.issue="";byId.set(t.id,t);
+  if(t===master)continue;
+  if(!names.has(t.name))names.set(t.name,[]);
+  names.get(t.name).push(t);
+ }
+ function edge(src,dst,pre){
+  if(!src||!dst)return;
+  if(!dst.edges.some(e=>e.src===src&&e.pre===!!pre))dst.edges.push({src,pre:!!pre});
+ }
+ function lookup(name,dst){
+  const matches=names.get(name)||[];
+  if(matches.length>1){
+   if(dst)dst.issue="duplicate route name";
+   else matches.forEach(t=>t.issue="duplicate destination");
+   return null;
+  }
+  return matches[0];
+ }
+ for(const t of tracks.concat(returns)){
+  const out=t.outName||"", parent=byId.get(t.groupId);
+  if(/^main$|^master$/i.test(out))edge(t,master);
+  else if(parent && (/^group$/i.test(out)||out===parent.name))edge(t,parent);
+  else if(/^(ext\.? out|external out|sends only|no output|no audio|no midi)/i.test(out)){}
+  else if(names.has(out)){
+   const dst=lookup(out);
+   if(dst){
+    if(dst!==parent && t.outChannel && !/track in|^in$/i.test(t.outChannel))dst.issue="check output tap";
+    edge(t,dst);
+   }
+  }else if(!out){edge(t,parent||master);if(t.audioOut)(parent||master).issue="output unavailable";}
+  else if(t.audioOut){(parent||master).issue="unknown output route";}
+  if(t.inRouteName && !names.has(t.inRouteName) && !/^(ext\.? in|external in|no input|resampling|no audio)/i.test(t.inRouteName))t.issue="unknown input route";
+  if(/^resampling$/i.test(t.inRouteName))t.issue="resampling input";
+  if(t.inRouteName && names.has(t.inRouteName)){
+   const src=lookup(t.inRouteName,t);
+   if(src){
+    if(t.inRouteChannel && !/pre fx|post fx|post mixer/i.test(t.inRouteChannel))t.issue="check input tap";
+    edge(src,t,/pre fx/i.test(t.inRouteChannel));
+   }
+  }
+  t.sends.forEach((on,j)=>{if(on)edge(t,returns[j]);});
+ }
+ // Longest upstream latency per track. In a send loop the edge that closes the loop is skipped
+ // (Live doesn't compensate it, and adding it counts the loop's latency twice). A result that
+ // skipped such an edge depends on where the walk started, so it isn't cached.
+ const memo={},out={},stack=new Set();let budget=20000;
+ function visit(t){
+  if(memo[t.id])return {lat:memo[t.id],cyc:false};
+  if(stack.has(t)){t.issue="routing feedback";return null;}
+  stack.add(t);budget--;
+  let lat=Z,cyc=false;
+  for(const e of t.edges){
+   const r=visit(e.src);
+   if(e.src.issue)t.issue=t.issue||"uncertain upstream route";
+   if(r===null){cyc=true;continue;}
+   if(r.cyc)cyc=true;
+   lat=lmax(lat,e.pre?r.lat:ladd(r.lat,e.src.chainLat));
+  }
+  stack.delete(t);
+  if(!cyc||budget<0)memo[t.id]=lat;
+  return {lat,cyc};
+ }
+ all.forEach(t=>{out[t.id]=visit(t).lat;});
+ return out;
+}
+
+function* gather() {
+  sweepNo++;
+  apiSeen = {};
+  const S = apiFor(new LiveAPI("live_set").id);
+  readTransport(S);
+  tempo = num((apiCalls++,S.get("tempo"))) || 120;
+  const sn = num((apiCalls++,S.get("signature_numerator"))) || 4, sd = num((apiCalls++,S.get("signature_denominator"))) || 4;
+  barBeats = sn * 4 / sd;
+  let srGuess = 0;
+  const trackIds = idsOf(S, "tracks"), retIds = idsOf(S, "return_tracks"), mainId = idsOf(S, "master_track")[0];
+
+  function* readTrack(id, path, kind) {
+    const A = apiFor(id);
+    const t = { path, kind, id: String(id), name: str((apiCalls++,A.get("name"))), groupId: "0",
+                sends: [], inRouteName: "", inRouteChannel: "", outRouteName: "", outRouteChannel: "", candidates: [] };
+    if(kind!=="master"){
+      t.audioOut=!!num((apiCalls++,A.get("has_audio_output")));
+      if(t.audioOut){
+        t.outName=routingName((apiCalls++,A.get("output_routing_type")));
+        t.outChannel=routingName((apiCalls++,A.get("output_routing_channel")));
+      }else t.outName="No Audio";
+      const mix = idsOf(A, "mixer_device")[0];
+      if (mix) idsOf(apiFor(mix), "sends").forEach(sid => t.sends.push(num((apiCalls++,apiFor(sid).get("value"))) > 1e-4));
+    }
+    if (kind === "track") {
+      const gt = (apiCalls++,A.get("group_track"));
+      t.groupId = Array.isArray(gt) ? String(gt[gt.length - 1]) : "0";
+      if(num((apiCalls++,A.get("has_audio_input"))) && !num((apiCalls++,A.get("is_foldable")))){
+        t.inRouteName = routingName((apiCalls++,A.get("input_routing_type")));
+        t.inRouteChannel = routingName((apiCalls++,A.get("input_routing_channel")));
+      }
+    }
+    t.chainLat = yield* walkChain(A, path, Z, "", t.candidates, (s, ms) => { if (s > 0 && ms > 0 && !srGuess) srGuess = s / ms * 1000; });
+    return t;
+  }
+
+  const tracks = [];
+  for (let i = 0; i < trackIds.length; i++) { progress = "track " + (i + 1) + " of " + trackIds.length; yield; tracks.push(yield* readTrack(trackIds[i], "live_set tracks " + i, "track")); }
+  const returns = [];
+  for (let j = 0; j < retIds.length; j++) { progress = "return tracks"; yield; returns.push(yield* readTrack(retIds[j], "live_set return_tracks " + j, "return")); }
+  progress = "Main";
+  const master = yield* readTrack(mainId, "live_set master_track", "master");
+  if (!sampleRate && srGuess) sampleRate = Math.round(srGuess);
+  const SR = sampleRate || 48000;
+
+  // Only solve the graph again if a routing input or latency source changed.
+  const graph=tracks.concat(returns,[master]);
+  const key=JSON.stringify(graph.map(t=>[t.kind,t.id,t.name,t.groupId,t.audioOut,t.outName,t.outChannel,t.inRouteName,t.inRouteChannel,t.sends,t.chainLat]));
+  if(!routeCache || routeKey!==key || rescanAsked){
+    routeCache=resolveRoutes(tracks,returns,master);
+    routeKey=key;routeIssues=graph.map(t=>t.issue);
+  }else graph.forEach((t,i)=>t.issue=routeIssues[i]);
+  const memo=routeCache;
+  yield;
+  const all = [];
+  tracks.concat(returns, [master]).forEach(t => {
+    const base = memo[t.id] || Z;
+    t.candidates.forEach(c => {
+      const u = ladd(base, c.localUpstream);
+      c.routeIssue=t.issue;c.upstream = u.n; c.src = u.src; c.trackName = t.name; c.trackId = t.id; all.push(c);
+    });
+  });
+  const others = all.filter(c => c.id !== selfId);
+
+  const changed=[],stable=[];
+  for(const c of others){
+    const dc=devCache[c.id], sig=JSON.stringify([c.path,c.isOn,c.upstream,c.routeIssue,c.devName,c.ownLatency]);
+    (dc && dc.sig===sig?stable:changed).push(c);
+    if(dc)dc.sig=sig;
+  }
+  dirtyCount=changed.length;
+  const priority=changed.concat(stable);
+  // forget cached facts about devices that are gone
+  const alive = {};
+  all.forEach(c => { alive[c.id] = 1; });
+  [profiles, syncInfo, devCache].forEach(cache => Object.keys(cache).forEach(id => { if (!alive[id]) delete cache[id]; }));
+
+  // which of Live's own devices are locked to the beat right now, read from their settings
+  let ci = 0;
+  for (const c of priority) {
+    progress = "device " + (++ci) + " of " + others.length;
+    c.syncWhy = "";
+    if (c.isPlugin || /^Mx/.test(c.cls) || /GroupDevice$/.test(c.cls)) continue;   // racks: macros can't be synced
+    yield;
+    if (/BeatRepeat/.test(c.cls)) { c.syncWhy = "it repeats on the beat grid"; continue; }
+    c.syncWhy = yield* beatLock(c);
+    c.synced = !!c.syncWhy || !!linkFor(c.path);      // a linked device stays listed, e.g. switched to free-running
+  }
+  // which knob fixes each device that can be tempo-synced
+  ci = 0;
+  for (const c of priority) {
+    progress = "device " + (++ci) + " of " + others.length;
+    c.suggest = null;
+    if (!c.synced) { c.prof = null; continue; }
+    yield;
+    c.prof = yield* profileFor(c);
+  }
+  if (DIAG_STEPS) others.filter(c => /PDC Test/.test(c.trackName)).forEach(c => {
+    const si = syncInfo[c.id];
+    dlog("TEST " + c.devName + " cls=" + c.cls + " on=" + c.isOn + " own=" + c.ownLatency + " up=" + c.upstream + " why=" + c.syncWhy + " synced=" + c.synced +
+      " prof=" + (c.prof && c.prof.kind) + " sw=" + (si ? si.sw.map(x => x.nm).join("/") : "-") + " amt=" + (si ? si.amt.length : "-"));
+  });
+  Object.keys(apis).forEach(id => { if (!apiSeen[id]) delete apis[id]; });
+  snap = { all, others, SR };
+}
+
+function finish() {
+  try { finishInner(); }
+  catch (e) {
+    post("PDC Fixer error: " + e + (e && e.stack ? "\n" + e.stack : "") + "\n");
+    dlog("finish error: " + e + " " + (e && e.stack));
+    restoreAllLinks();scanErr = "Error: " + String(e && e.message || e) + (e && e.lineNumber ? " (line " + e.lineNumber + ")" : "");
+    snapBad = true;
+    render();
+  }
+}
+let snapBad = false;
+function finishInner() {
+  if(finishing)rescanSoon();
+  const g=finishSteps();while(!g.next().done){}
+}
+function* finishSteps() {
+  snapBad = false;
+  const all = snap.all, others = snap.others, SR = snap.SR;
+  allOrder = all;
+  allCands = others;
+
+  const byId=new Map(others.map(c=>[c.id,c]));
+  if(!Object.keys(ignoredIds).length)others.forEach(c=>{if(ignore.includes(keyOf(c)))ignoredIds[c.id]=true;});
+  ignore=others.filter(c=>ignoredIds[c.id]).map(keyOf);
+  if(selected){
+    const c=byId.get(selected.id);
+    if(!c){endCompare();selected=null;menuIds=[];}
+    else Object.assign(selected,{path:c.path,devName:c.devName,trackName:c.trackName});
+  }
+  links.forEach(l=>{
+    const c=l.did?byId.get(l.did):others.find(o=>o.path===l.path && o.devName===l.devName && o.trackName===l.trackName);
+    if(!c){slotFree(l);l.missing=true;return;}
+    if (l.path !== c.path && l.origin === "auto") {
+      slotFree(l);
+      l.missing = true;
+      return;
+    }
+    Object.assign(l,{did:c.id,cand:c,path:c.path,trackName:c.trackName,devName:c.devName,missing:false});
+  });
+  const lost=links.filter(l=>l.missing && l.origin!=="auto");
+  if(lost.length)notice={text:"Removed "+lost.length+" missing link(s). Relink after undo.",good:false,until:Date.now()+8000};
+  links=links.filter(l=>!l.missing);
+  others.forEach(c => { c.suggest = null; });
+  otherFixer = findOtherFixer();
+  // auto-link known devices; suggest a knob for the rest
+  const suggestOne=c=>{
+    if (ignoredIds[c.id] || !c.prof || c.prof.phaseIdx < 0 || representative(c.path)) return;
+    if (c.prof.kind === "known") {
+      if (!autoOn || !isActive || otherFixer || ignoredIds[c.id]) return;
+      const ppath = c.path + " parameters " + c.prof.phaseIdx;
+      if (blockedReason(ppath)) return;
+      L.path = ppath;
+      if (isNaN(displayOf(ppath, num((apiCalls++,L.get("value")))))) return;
+      if(!validDevice(c))return; const autoLink={ did:c.id,path: c.path, devName: c.devName, trackName: c.trackName, paramIdx: c.prof.phaseIdx,
+        paramName: c.prof.phaseName, mode: modeFor(c.prof), cycle: CYCLE_AUTO, rate: c.prof.rate,
+        lastDelta: 0, origin: "auto", cand: c, missing: false }; if(capture(autoLink,c))links.push(autoLink);
+    } else if (c.prof.kind === "guess" && c.upstream > 0) {
+      c.suggest = c.prof;
+    }
+  };
+  for(const c of others){if(c.prof)yield; suggestOne(c);}
+
+  if(comparing && (otherFixer||!isActive||!validDevice(comparing.l.cand)||comparing.temp&&(!byId.has(comparing.l.did)||byId.get(comparing.l.did).routeIssue)))endCompare();
+  const queue=[];
+  const prepare=l=>{
+    l.correctionMs=l.cand.upstream/SR*1000;
+    if(comparing && comparing.l===l)return;
+    if(!isActive||otherFixer||!l.cand.isOn){restoreLink(l);l.note="off";return;}
+    applyLink(l,queue);
+  };
+  for(const l of links){yield;prepare(l);}
+  queue.sort((a,b)=>Number(a.l.origin==="auto")-Number(b.l.origin==="auto"));
+  queue.slice(MOD_SLOTS).forEach(x=>{slotFree(x.l);x.l.note="limit";});
+  // A fast pass can supersede a queued value while a large sweep yields.
+  for(const job of queue.slice(0,MOD_SLOTS)){
+    if(job.serial===job.l.checkSerial && !(comparing&&comparing.l===job.l))sendPlan(job);
+  }
+  // a slot whose link is gone must not keep modulating its knob
+  for (let k = 0; k < MOD_SLOTS; k++) {
+    const sl = slots[k];
+    if (sl && sl.owner && links.indexOf(sl.owner) < 0 && !(comparing && comparing.l === sl.owner)) {
+      outlet(OUT_MOD,[k,"sync",0,0,0]);
+  outlet(OUT_MOD, [k, "val", 0]); outlet(OUT_MOD, [k, "id", 0]); slots[k] = null;
+    }
+  }
+  saveLinks();
+
+  // every device's status, the size of each view, and what's new since the last sweep
+  stOf = {};
+  others.forEach(c => { stOf[c.path] = rowView(c, SR).st; });
+  const now = Date.now();
+  const earlyNow = others.filter(needsFix).map(c => c.id);
+  const attnNow = others.filter(c => attention(c)).map(c => c.id);
+  if (prevEarly) {
+    // only devices PDC Fixer can do something about (a plug-in with no timing knob isn't news)
+    const fresh = others.filter(c => earlyNow.indexOf(c.id) >= 0 && prevEarly.indexOf(c.id) < 0 && (isFixed(c) || attention(c)));
+    if (fresh.length) notice = noticeFor(fresh, SR, now);
+    // NEW marks what changed by itself; not the device you're looking at (e.g. one you just unlinked)
+    const selId = selected ? (others.find(c => c.path === selected.path) || {}).id : null;
+    attnNow.forEach(id => { if (prevAttn.indexOf(id) < 0 && id !== selId) newAt[id] = now; });
+  }
+  Object.keys(newAt).forEach(id => { if (now - newAt[id] > NEW_MS || attnNow.indexOf(id) < 0) delete newAt[id]; });
+  prevEarly = earlyNow; prevAttn = attnNow;
+  if (rescanAsked) {
+    rescanAsked = false;
+    notice = { text: "Rescanned · " + all.length + " device" + (all.length === 1 ? "" : "s") + " read", good: true, until: now + 4000 };
+  }
+
+  const sources = all.filter(c => c.ownLatency > 0);
+  counts = {};
+  for (let f = 0; f <= F_LAST; f++) counts[f] = f === F_SOURCES ? sources.length : others.filter(c => inView(c, f)).length;
+
+  if (filterMode === F_SOURCES) {
+    rows = sources.sort((a, b) => b.ownLatency - a.ownLatency);
+    if(!finishing)render();
+    return;
+  }
+  // the selected device stays listed while it's selected, even if it no longer matches the view
+  rows = others.filter(c => inView(c, filterMode) || (selected && selected.path === c.path));
+  if (sortMode) rows = rows.map((c, i) => [c, i]).sort((a, b) => (b[0].upstream - a[0].upstream) || (a[1] - b[1])).map(x => x[0]);
+  if(!finishing)render();
+}
+
+// amber, blue or red: something you can or should act on
+function attention(c) { const st = stOf[c.path]; return st === "early" || st === "suggest" || st === "warn"; }
+function inView(c, f) {
+  if (f === F_ALL) return true;
+  if (f === F_EARLY) return c.upstream > 0 && c.synced && !(c.prof && c.prof.kind === "compensated");
+  if (f === F_ATTN) return attention(c);
+  if (f === F_FIXED) return !!representative(c.path);
+  if (f === F_TRACK) return !!selTrackId && c.trackId === selTrackId;
+  return !!c.synced || !!representative(c.path);
+}
+// "Gullfoss · Auto Pan now 23.7 ms early, applied"
+function noticeFor(fresh, SR, now) {
+  const src = [];
+  fresh.forEach(c => aheadNames(c).split(", ").forEach(n => { if (n !== "unknown" && src.indexOf(n) < 0) src.push(n); }));
+  const fixed = fresh.filter(isFixed).length, attn = fresh.filter(attention).length;
+  let text;
+  if (fresh.length === 1) {
+    const c = fresh[0];
+    text = c.devName.split(" › ").pop() + " now " + fmtMs(c.upstream / SR * 1000) + " early · " + (fixed ? "applied" : "needs attention");
+  } else {
+    text = fresh.length + " now early" + (fixed ? " · " + fixed + " applied" : "") + (attn ? " · " + attn + " to check" : "");
+  }
+  if (src.length) text += " (" + src.slice(0, 2).join(", ") + (src.length > 2 ? "…" : "") + ")";
+  return { text, good: attn === 0 && fixed === fresh.length, until: now + NOTICE_MS };
+}
+
+// Another PDC Fixer that is on and comes before this one in the Set wins;
+// two would add their corrections together.
+function peer(id,on){
+ const key=String(id);
+ if(key===selfId)return;
+ if(on)peers[key]=Date.now();else delete peers[key];
+}
+// Auto Pan maintains its phase through synced rate automation. Anchor
+// the shift to the initial rate for this playback pass only.
+let playingNow=false, playEpoch=0;
+function readTransport(song){
+ const on=!!num((apiCalls++,song.get("is_playing")));
+ if(on!==playingNow){playingNow=on;playEpoch++;}
+}
+// Only skip deep path resolution for an already verified native Auto Pan.
+// Sample every control used by the timing formula. Revalidate the entire
+// identity during each sweep and whenever the sampled state changes.
+function nativeState(l){
+ if(!l.runtime || l.paramName!=="LFO Offset" || !/^AutoPan/.test(l.cand.cls) || l.note || !(l.slot>=0) || !slots[l.slot] || slots[l.slot].owner!==l)return "";
+ try{
+   const d=apiFor(l.cand.id);
+   if(String(d.id)!==String(l.cand.id)||!num((apiCalls++,d.get("is_active"))))return "";
+   const state=[playEpoch,tempo,barBeats,l.correctionMs,l.runtime,l.path,l.cand.routeIssue];
+   for(const id of l.runtime.split(",")){
+     const a=apiFor(id);
+     if(String(a.id)!==id)return "";
+     state.push(num((apiCalls++,a.get("value"))),num((apiCalls++,a.get("state"))));
+   }
+   return JSON.stringify(state);
+ }catch(e){return "";}
+}
+let idleUntil=0;
+function fastUpdate(){
+ const now=Date.now();
+ if(now-lastPing>=500){
+  lastPing=now;
+  outlet(7,["peer",Number(selfId),isActive?1:0]);
+  if(snap){
+   const leader=findOtherFixer();
+   if(leader!==otherFixer){otherFixer=leader;refresh();}
+  }
+ }
+ if(!isActive||otherFixer||!snap||snapBad||!links.length||now-lastFast<15)return;
+ lastFast=now;
+ readTransport(apiFor(songId));
+ if(!playingNow && now<idleUntil && !comparing)return;
+ idleUntil=playingNow?0:now+75;
+ const bpm=num((apiCalls++,apiFor(songId).get("tempo")));
+ const changed=bpm>0&&bpm!==tempo;
+ if(changed)tempo=bpm;
+ let redraw=changed;
+ const activeLinks=links.filter(l=>l.correctionMs && l.cand && l.cand.isOn && l.note!=="limit");
+ const n=activeLinks.length;
+ for(let k=0;k<Math.min(2,n);k++){
+  const l=activeLinks[cursor++%n];
+  if(!l.cand||!l.cand.isOn||!l.correctionMs||l.note==="limit"||comparing&&comparing.l===l)continue;
+  const old=l.note,prev=l.lastDelta;
+  const stamp=nativeState(l);
+  if(stamp && stamp===l.fastStamp)continue;
+  applyLink(l);
+  l.fastStamp=stamp;
+  if(old!==l.note||prev!==l.lastDelta)redraw=true;
+ }
+ if(redraw){
+   stOf={};allCands.forEach(c=>{stOf[c.path]=rowView(c,sampleRate||48000).st;});
+   counts[F_ATTN]=allCands.filter(attention).length;
+   if(filterMode===F_ATTN)rows=allCands.filter(c=>attention(c)||selected&&c.id===selected.id);
+   render();
+  }
+}
+function findOtherFixer(){
+ for(const c of allOrder){
+  if(c.id===selfId)return "";
+  if(c.isOn && /^Mx/.test(c.cls) && peers[c.id] && Date.now()-peers[c.id]<4000)return c.devName+" on "+c.trackName;
+ }
+ return "";
+}
+
+const Z = { n: 0, src: [] };
+function lmax(a, b) { return b.n > a.n ? b : a; }
+function ladd(a, b) { return b.n === 0 ? a : a.n === 0 ? b : { n: a.n + b.n, src: a.src.concat(b.src) }; }
+
+// Walk a device chain starting `upstream` (latency already in front of it).
+// Returns the latency at the end of the chain, measured from the chain's own
+// input (so a track's chain starts at Z). Each device records what's in front
+// of it in localUpstream.
+// A device's class and whether it can hold chains never change, so they're read once.
+let devCache = {};
+function cachedName(id, A) {
+  let dc = devCache[id];
+  if (!dc) dc = devCache[id] = {};
+  if (dc.name === undefined || sweepNo - dc.nameAt >= NAME_EVERY) { dc.name = str((apiCalls++,A.get("name"))); dc.nameAt = sweepNo; }
+  return dc.name;
+}
+
+function* walkChain(container, path, upstream, prefix, out, srCb) {
+  const ids = idsOf(container, "devices");
+  let acc = upstream;
+  for (let i = 0; i < ids.length; i++) {
+    yield;
+    const id = ids[i];
+    const dpath = path + " devices " + i;
+    const A = apiFor(id);
+    let dc = devCache[id];
+    if (!dc || dc.cls === undefined) {
+      dc = devCache[id] = Object.assign(dc || {}, { cls: str((apiCalls++,A.get("class_name"))), chains: num((apiCalls++,A.get("can_have_chains"))) !== 0 });
+    }
+    const name = cachedName(id, A);
+    const cls = dc.cls;
+    const isOn = num((apiCalls++,A.get("is_active"))) !== 0;
+    const own = num((apiCalls++,A.get("latency_in_samples")));
+    if (own > 0 && !sampleRate) srCb(own, num((apiCalls++,A.get("latency_in_ms"))));
+    const canChains = dc.chains;
+    const isPlugin = /PluginDevice/.test(cls);
+    out.push({
+      id, path: dpath, devName: prefix + name, cls, isOn, isPlugin,
+      localUpstream: acc, ownLatency: own,
+      // plug-ins and Max for Live devices can't be read reliably, so they always count;
+      // Live's own devices are checked from their settings in doScan (beatLock)
+      synced: isPlugin || /^Mx|BeatRepeat/.test(cls),
+    });
+    let next = ladd(acc, own > 0 ? { n: own, src: [id] } : Z);
+    if (canChains) {
+      // parallel chains are aligned to the slowest one; Drum Rack return chains come after them
+      const cids = idsOf(A, "chains");
+      let chainMax = acc;
+      for (let c = 0; c < cids.length; c++) {
+        const CA = apiFor(cids[c]);
+        const cname = cachedName(cids[c], CA);
+        chainMax = lmax(chainMax, yield* walkChain(CA, dpath + " chains " + c, acc, prefix + name + " › " + cname + " › ", out, srCb));
+      }
+      const rids = /DrumGroup/.test(cls) ? idsOf(A, "return_chains") : [];
+      let retMax = chainMax;
+      for (let r = 0; r < rids.length; r++) {
+        const RA = apiFor(rids[r]);
+        const rname = cachedName(rids[r], RA);
+        retMax = lmax(retMax, yield* walkChain(RA, dpath + " return_chains " + r, chainMax, prefix + name + " › " + rname + " › ", out, srCb));
+      }
+      next = lmax(next, lmax(chainMax, retMax));
+    }
+    acc = next;
+  }
+  return acc;
+}
+
+// ---------------------------------------------------------------- device profiles
+
+// Which parameter shifts a device's cycle, in what unit, and where its rate is.
+// ---- beat-lock detection for Live's own devices
+// A device is locked to the beat when one of its modulation sync settings is on:
+// "LFO Mode: Synced", "LFO Sync: On", "Retrigger Mode: Sync" and so on.
+// Delay-time sync (Delay, Echo, Grain Delay, Filter Delay, Roar's feedback) is
+// left out: it sets a length measured from the incoming audio, not a place on the beat.
+let syncInfo = {};
+const SYNC_NAME = /mode|sync|retrig/i;
+const SYNC_SKIP = /(^|\s)[lr](\s|$)|^[123] |delay|dly|^fb\b|feedback|swing|quantiz|unit|channel|smoothing|ping|type|^mode$/i;
+const SYNC_ON = /^(sync|synced|triplet|dotted|16th|sixteenth|16th triplet|16th dotted|beat|beats)$/i;
+const LFO_AMOUNT = /^lfo\s*>|<\s*mod$/i;          // Delay "LFO > Filter", Echo "Flt < Mod": routing amounts
+
+// a handle that follows the parameter itself, even if its device moves
+function paramApi(path) { return new LiveAPI("id " + new LiveAPI(path).id); }
+
+// Every device of one kind (all Auto Filters, all Roars ...) has the same parameter list, so the
+// names are read once per kind, not once per device: in a Set with a thousand devices that's
+// a few dozen kinds instead of tens of thousands of reads.
+let kindInfo = {};
+function* syncInfoFor(c) {
+  const cached = syncInfo[c.id];
+  // Grouping can keep a device ID while replacing its parameter handles.
+  if (cached && cached.n > 0 && cached.path === c.path) return cached;
+  if (cached) delete profiles[c.id];
+  // Count the parameters; don't ask for the list of them: in Live 12 that list takes
+  // ~650 ms for a big device like EQ Eight and freezes Live while it's being made.
+  const n = op("param count of " + c.devName + " (" + c.cls + ")", () => safeCount(c.path,"parameters"));
+  const key = c.cls + ":" + n;
+  const pp = k => c.path + " parameters " + k;
+  let K = kindInfo[key];
+  if (!K) {
+    const sw = [], amt = [];
+    let modeK = -1, retrigK = -1;
+    for (let k = 0; k < n; k++) {
+      if (k % 6 === 5) yield;
+      // (Live ignores L.path = "id N", so parameters are reached by their path)
+      L.path = pp(k);
+      const PA = L;
+      const nm = op("name " + k + " of " + c.devName, () => str((apiCalls++,PA.get("name"))));
+      if (nm === "Mode") modeK = k;
+      if (LFO_AMOUNT.test(nm)) amt.push(k);
+      if (!SYNC_NAME.test(nm) || SYNC_SKIP.test(nm)) continue;
+      if (num((apiCalls++,PA.get("is_quantized"))) === 0) continue;
+      if (/retrigger mode/i.test(nm)) retrigK = k;
+      sw.push({ k, nm });
+    }
+    K = kindInfo[key] = { sw, amt, modeK, retrigK, disp: {} };
+    if (DIAG_STEPS) dlog("KIND " + key + " sw=" + sw.map(x => x.nm).join("/"));
+  }
+  const P = k => op("switch param " + k + " of " + c.devName, () => paramApi(pp(k)));
+  return (syncInfo[c.id] = { path:c.path, n, pp, sw: K.sw.map(x => ({ k: x.k, nm: x.nm, api: P(x.k) })),
+    amt: K.amt.map(P), modeK: K.modeK, retrigK: K.retrigK, disp: K.disp });
+}
+
+function* beatLock(c) {
+  const info = yield* syncInfoFor(c);
+  if (!info.sw.length) return "";
+  // how a switch's value is displayed doesn't change, so it's asked for once per value
+  const shown = k => {
+    const s = info.sw.find(x => x.k === k);
+    let raw;
+    if (s) raw = num((apiCalls++,s.api.get("value")));
+    const PA = s ? s.api : new LiveAPI(info.pp(k));
+    if (!s) raw = num((apiCalls++,PA.get("value")));
+    const key = k + ":" + raw;
+    if (!(key in info.disp)) info.disp[key] = str((apiCalls++,PA.call("str_for_value", raw))).trim();
+    return info.disp[key];
+  };
+  // an LFO whose routing amounts are all at 0 isn't doing anything
+  if (info.amt.length && info.amt.every(a => Math.abs(num((apiCalls++,a.get("value")))) < 1e-6)) return "";
+  for (const s of info.sw) {
+    const v = shown(s.k);
+    const on = SYNC_ON.test(v) || (/sync$/i.test(s.nm) && /^on$/i.test(v));
+    if (!on) continue;
+    if (num((apiCalls++,s.api.get("state"))) === 1) continue;                // inactive in the current mode
+    if (s.k === info.retrigK && info.modeK >= 0 && !/retrig/i.test(shown(info.modeK))) continue;   // Spectral Time: retrigger off
+    return s.nm + ": " + v;
+  }
+  return "";
+}
+
+// Plug-ins (and Live devices) of one kind have the same parameters, so the knob search is done
+// once per kind. A kind is recognized by its parameter count and a few parameter names.
+let profileKinds = {};
+function* profileFor(c) {
+  const cached = profiles[c.id];
+  if(cached && cached.n>0 && cached.path===c.path && sweepNo-cached.at<4 && !rescanAsked)return cached.prof;
+  const n = safeCount(c.path, "parameters");
+  if (cached && cached.n === n && n>0 && cached.path===c.path && (!(c.isPlugin || /^Mx/.test(c.cls)) || sweepNo-cached.at<5)) return cached.prof;
+  const pname = k => { L.path = c.path + " parameters " + k; return str((apiCalls++,L.get("name"))); };
+  const kindKey = (c.isPlugin || /^Mx/.test(c.cls)) ? "" : c.cls + ":" + n + ":" + (n ? [0, n >> 1, n - 1].map(pname).join("|") : "") + (/^Mx/.test(c.cls) ? ":" + c.devName.split(" › ").pop() : "");
+  if (kindKey && profileKinds[kindKey]) { profiles[c.id] = { n, path:c.path,at:sweepNo,prof: profileKinds[kindKey] }; return profileKinds[kindKey]; }
+  yield;
+  const names = [];
+  for (let k = 0; k < n; k++) { if (k % 12 === 11) yield; op("profile name " + k + " of " + c.devName + " (" + c.cls + ")", () => { L.path = c.path + " parameters " + k; names.push(str((apiCalls++,L.get("name")))); }); }
+  const idx = nm => names.indexOf(nm);
+  let prof;
+  if (/AutoPan|AutoFilter/.test(c.cls) && idx("LFO Offset") >= 0 && idx("LFO Mode") >= 0) {
+    prof = { kind: "known", phaseIdx: idx("LFO Offset"), phaseName: "LFO Offset", unit: "deg", sign: -1,
+             rate: { type: "mode", mode: idx("LFO Mode"), synced: idx("LFO Synced"), six: idx("LFO 16th") } };
+  } else if (/Shifter/.test(c.cls) && idx("LFO Offset") >= 0 && idx("LFO Sync") >= 0) {
+    prof = { kind: "known", phaseIdx: idx("LFO Offset"), phaseName: "LFO Offset", unit: "deg", sign: -1,
+             rate: { type: "onoff", on: idx("LFO Sync"), synced: idx("LFO Synced") } };
+  } else if (/Phaser|AutoShift/.test(c.cls)) {
+    prof = { kind: "none", phaseIdx: -1, why: "its LFO has no offset control" };
+  } else if (/^Mx/.test(c.cls) && (/^(LFO|Shaper|Shaper MIDI|Envelope Follower)$/.test(c.devName.split(" › ").pop()) ||
+             (idx("Time Mode") >= 0 && idx("Depth") >= 0 && idx("Jitter") >= 0 && idx("Phase") >= 0))) {
+    // Live's own modulators: Live lines their modulation up with the audio (measured), so nothing to correct
+    prof = { kind: "compensated", phaseIdx: -1, why: "Live already lines up its modulation" };
+  } else if (/BeatRepeat/.test(c.cls)) {
+    prof = { kind: "none", phaseIdx: -1, why: "it follows the song position directly" };
+  } else {
+    // In Live's own devices a knob called just "Phase" (Echo, Corpus, Chorus...) sets how far apart the
+    // left and right LFOs run, not where the LFO is in time, so only an "Offset" knob counts there.
+    prof = yield* guessProfile(c.path, names, !c.isPlugin && !/^Mx/.test(c.cls));
+  }
+  profiles[c.id] = { n, path:c.path,prof, at:sweepNo };
+  if(kindKey) profileKinds[kindKey] = prof;
+  return prof;
+}
+
+// Best guess for an unknown device: a phase / offset knob that shows ° or %,
+// plus a rate knob that shows a note value. Only ever offered as a suggestion.
+function* guessProfile(path, names, liveDevice) {
+  let rates=[]; let best = -1, bestScore = 0, bestUnit = "", rateIdx = -1;
+  for (let k = 0; k < names.length; k++) {
+    if (k % 6 === 5) yield;
+    const nm = names[k];
+    const ppath = path + " parameters " + k;
+    L.path = ppath;
+    const quant = num((apiCalls++,L.get("is_quantized"))) !== 0;
+    const disp = displayStr(ppath, num((apiCalls++,L.get("value"))));
+    if (/rate|sync|div|speed|length|beat|time/i.test(nm) && !/delay|echo|reverb/i.test(nm) && parseBeats(disp,false)>0) rates.push(k);
+    if (quant || /stereo offset|env(?:elope)? shift/i.test(nm)) continue;
+    const unit = /°|deg/i.test(disp) ? "deg" : /%/.test(disp) ? "pct" : "";
+    if (liveDevice && !/offset/i.test(nm)) continue;
+    let s = 0;
+    if (/phase/i.test(nm)) s += 3;
+    if (/offset|shift|start/i.test(nm)) s += unit === "deg" ? 3 : 1;
+    if (/lfo|mod|cycle/i.test(nm) && s > 0) s += 1;
+    if (unit === "deg") s += 2; else if (unit !== "pct") s -= 3;
+    if (/stereo|spread|width|spin|l\/r|diff|invert|mix|amount|depth|level|gain|vol/i.test(nm)) s -= 6;
+    if (s > bestScore) { bestScore = s; best = k; bestUnit = unit; }
+  }
+  if (best < 0 || bestScore < 4) return { kind: "none", phaseIdx: -1, why: liveDevice ? "its LFO has no timing offset control" : "no phase or offset control found" };
+  const group = n => ((n.match(/(?:lfo|mod|osc|env)\s*\d+/i)||[""])[0]).toLowerCase().replace(/\s/g,"");
+  const paired=rates.filter(k=>group(names[k])===group(names[best]));
+  if(paired.length===1) rateIdx=paired[0];
+  return { kind: "guess", phaseIdx: best, phaseName: names[best], unit: bestUnit, sign: -1,
+           rate: rateIdx >= 0 ? { type: "param", idx: rateIdx } : null };
+}
+
+// Current cycle length in beats, from the device's own controls.
+// > 0 beats; 0 = free-running LFO (nothing to line up); -1 = can't tell.
+function rateBeats(path, rate) {
+  const disp = k => { const p = path + " parameters " + k; L.path = p; return displayStr(p, num((apiCalls++,L.get("value")))); };
+  if (rate.type === "mode") {
+    const m = disp(rate.mode).toLowerCase();
+    if (/16th|sixteenth/.test(m) && rate.six >= 0) { const v = parseFloat(disp(rate.six)); return v > 0 ? v / 4 : -1; }
+    if (/synced|triplet|dotted/.test(m) && rate.synced >= 0) {
+      const b = parseBeats(disp(rate.synced), true);
+      if (b <= 0) return -1;
+      return /triplet/.test(m) ? b * 2 / 3 : /dotted/.test(m) ? b * 1.5 : b;
+    }
+    return 0;
+  }
+  if (rate.type === "onoff") {
+    if (!/^on$/i.test(disp(rate.on).trim())) return 0;
+    const b = parseBeats(disp(rate.synced), true);
+    return b > 0 ? b : -1;
+  }
+  if (rate.type === "param") { const b = parseBeats(disp(rate.idx), false); return b > 0 ? b : -1; }
+  return -1;
+}
+
+// "1/8" "1/4 D" "1/8T" "3/16" "2 bars"; bare "4" "1.5" (whole notes) only when allowBare
+function parseBeats(s, allowBare) {
+  s = String(s).trim().toLowerCase();
+  let m = s.match(/^(\d+(?:\.\d+)?)\s*bars?$/);
+  if (m) return parseFloat(m[1]) * barBeats;
+  m = s.match(/^(\d+)\s*\/\s*(\d+)\s*(d|t|\.|dotted|triplet)?$/);
+  if (m) {
+    let b = 4 * Number(m[1]) / Number(m[2]);
+    if (m[3] === "d" || m[3] === "." || m[3] === "dotted") b *= 1.5;
+    if (m[3] === "t" || m[3] === "triplet") b *= 2 / 3;
+    return b;
+  }
+  if (allowBare) { m = s.match(/^(\d+(?:\.\d+)?)$/); if (m) return parseFloat(m[1]) * 4; }
+  return 0;
+}
+
+// ---------------------------------------------------------------- applying
+
+function blockedReason(ppath) {
+  L.path = ppath;
+  if (num((apiCalls++,L.get("state"))) === 2) return "mapped to a macro";
+  return "";
+}
+
+// Automation on the controls that set a linked device's LFO rate. The correction is worked out
+// for the rate last read, so an export (or fast changes) can't follow rate automation.
+const RATE_AUTO = "rate automated · check by ear";
+function rateAutomated(l) {
+  const r = l.rate;
+  if (!r || l.customBeats || l.customMs || l.cycle !== CYCLE_AUTO) return false;
+  const idx = [r.mode, r.six, r.synced, r.on, r.idx].filter(i => typeof i === "number" && i >= 0);
+  for (const i of idx) {
+    L.path = l.path + " parameters " + i;
+    if (num((apiCalls++,L.get("automation_state"))) === 1) return true;
+  }
+  return false;
+}
+
+function cycleBeatsFor(l) {
+  if (l.cycle === CYCLE_AUTO && l.rate) return rateBeats(l.path, l.rate);
+  if(l.cycle===CYCLE_AUTO) return -1;
+  if(l.cycle>=4 && l.cycle<=6) return barBeats*Math.pow(2,l.cycle-4);
+  return CYCLES[l.cycle] || -1;
+}
+
+function deltaFor(l) {
+  const m = MODES[l.mode] || MODES[3];
+  const ms = l.correctionMs || 0;
+  l.cycleBeats = null;
+  if (m.unit === "ms") return m.sign * ms;
+  if(l.customMs>0) return m.sign*ms/l.customMs*(l.period || (m.unit==="deg"?360:100));
+  let cb = l.customBeats || cycleBeatsFor(l);
+  const anchor = playingNow && cb>0 && !l.customBeats && l.cycle===CYCLE_AUTO &&
+    l.cand && /^AutoPan/.test(l.cand.cls) && l.rate && l.rate.type==="mode" && l.paramName==="LFO Offset";
+  if(anchor){
+    if(l.anchorEpoch!==playEpoch){l.anchorEpoch=playEpoch;l.initialCycle=cb;}
+    cb=l.initialCycle;
+  }else l.anchorEpoch=-1;
+  l.cycleBeats = cb;
+  if (cb === 0) { l.note = "free"; return 0; }
+  if (cb < 0) { l.note = "cycle?"; return 0; }
+  const beats = ms / 1000 * tempo / 60;
+  return m.sign * (beats / cb) * (l.period || (m.unit === "deg" ? 360 : 100));
+}
+
+// ---- modulation slots (one live.modulate~ each)
+function slotFor(l) {
+  if (l.slot !== undefined && l.slot >= 0 && slots[l.slot] && slots[l.slot].owner === l) return l.slot;
+  for (let k = 0; k < MOD_SLOTS; k++) {
+    if (!slots[k] || !slots[k].owner) { slots[k] = { owner: l, pid: 0, val: null }; l.slot = k; return k; }
+  }
+  l.slot = -1;
+  return -1;
+}
+function slotSet(k, pid, val) {
+  const s = slots[k];
+  if (s.pid !== pid) { if(s.pid)outlet(OUT_MOD,[k,"val",0]); outlet(OUT_MOD, [k, "id", Number(pid)]); s.pid = pid; s.val = null; }
+  if (s.val === null || Math.abs(s.val - val) > 1e-7) { outlet(OUT_MOD, [k, "val", val]); s.val = val; }
+}
+function slotFree(l) {
+  const k = l.slot;
+  if (k === undefined || k < 0 || !slots[k] || slots[k].owner !== l) return;
+  outlet(OUT_MOD,[k,"sync",0,0,0]);
+  outlet(OUT_MOD, [k, "val", 0]);
+  outlet(OUT_MOD, [k, "id", 0]);
+  slots[k] = null;
+  l.slot = -1;
+}
+
+function validDevice(c){if(!c)return false; L.path=c.path; return String(L.id)===String(c.id);}
+function validMenu(c,k){
+ if(!validDevice(c)||!menuIds[k])return false;
+ L.path=c.path+" parameters "+k;
+ return Number(L.id)>0 && Number(L.id)===menuIds[k][0] && str((apiCalls++,L.get("name")))===menuIds[k][1];
+}
+function identity(l,c){
+ if(!validDevice(c))return null;
+ const indices=[l.paramIdx];
+ if(l.rate) for(const k of ["mode","synced","six","on","idx"])if(l.rate[k]>=0)indices.push(l.rate[k]);
+ const ids=[], meta=[c.cls];
+ for(const k of indices){
+  L.path=c.path+" parameters "+k;
+  const id=Number(L.id);
+  if(!(id>0))return null;
+  ids.push(id);
+  meta.push([str((apiCalls++,L.get("name"))),num((apiCalls++,L.get("min"))),num((apiCalls++,L.get("max"))),num((apiCalls++,L.get("is_quantized")))]);
+ }
+ return {fp:JSON.stringify(meta),ids:ids.join(","),name:meta[1][0],pid:ids[0]};
+}
+function capture(l,c){
+ const f=identity(l,c);
+ if(!f || (l.paramName && l.paramName!==f.name))return false;
+ Object.assign(l,{fp:f.fp,runtime:f.ids,paramName:f.name,did:c.id,cand:c});
+ return true;
+}
+function sendPlan(x){
+ const l=x.l,k=slotFor(l);
+ if(k<0){l.note="limit";l.lastDelta=0;return;}
+ slotSet(k,x.pid,x.mod);
+ // Native Auto Pan can follow host BPM during accelerated rendering.
+ // Configure the Max arithmetic once, with no Live API reads on tempo ticks.
+ const sig=x.sync ? x.sync.join(":") : "";
+ if(slots[k].sync!==sig){
+   outlet(OUT_MOD,[k,"sync",...(x.sync || [0,0,0])]);
+   slots[k].sync=sig;
+ }l.lastDelta=x.delta;
+}
+function applyLink(l,queue){
+  l.fastStamp="";l.checkSerial=(l.checkSerial||0)+1;
+ const stop=why=>{slotFree(l);l.lastDelta=0;l.note=why;l.warn="";};
+ try{
+  l.note="";
+  if(l.cand.routeIssue)return stop(l.cand.routeIssue);
+  if(!queue && !num((apiCalls++,apiFor(l.cand.id).get("is_active"))))return stop("off");
+  if(!l.correctionMs)return stop("");
+  if(!l.fp)return stop("legacy link · relink");
+  const f=identity(l,l.cand);
+  if(!f || f.fp!==l.fp || (l.runtime && l.runtime!==f.ids))return stop("controls changed · relink");
+  l.runtime=f.ids;
+  const p=l.path+" parameters "+l.paramIdx, block=blockedReason(p);
+  if(block)return stop(block);
+  const cur=num((apiCalls++,L.get("value"))),lo=num((apiCalls++,L.get("min"))),hi=num((apiCalls++,L.get("max")));
+  const delta=deltaFor(l);
+  if(l.note)return stop(l.note);
+  if(!Number.isFinite(delta)||hi<=lo)return stop("invalid range");
+  if(Math.abs(delta)<1e-8)return stop("");
+  const unit=MODES[l.mode].unit, period=l.period||(unit==="deg"?360:100);
+  const key=[f.ids,cur,delta,unit,period,l.paramName==="LFO Offset" && /^AutoPan/.test(l.cand.cls) ? "" : displayStr(p,cur)].join("|");
+  let x=l.plan;
+  if(!x || x.key!==key || Date.now()-x.at>4000){
+   const base=displayOf(p,cur), low=displayOf(p,lo), high=displayOf(p,hi);
+   if(![base,low,high].every(Number.isFinite)||low===high)return stop("unreadable range");
+   if(unit!=="ms" && Math.abs(high-low)<period*0.99)return stop("check phase range");
+   const disp=displayStr(p,cur);
+   if((unit!=="ms" && /ms|hz|db|\bsec/i.test(disp))||(unit==="ms" && /°|%|hz|db|\bsec|\ds$/i.test(disp))||(unit==="deg" && /%/.test(disp))||(unit==="pct" && /°/.test(disp)))return stop("check units");
+   let target=base+delta;
+   if(unit!=="ms"){
+    const min=Math.min(low,high),max=Math.max(low,high);
+    const a=Math.ceil((min-target)/period),b=Math.floor((max-target)/period);
+    if(a>b)return stop("phase outside range");
+    target+=period*Math.max(a,Math.min(b,Math.round((base-target)/period)));
+   }
+   // Native LFO Offset is linear. Avoid inverse lookup through a rounded display.
+   const linear = l.cand.prof && l.cand.prof.kind==="known" && l.paramName==="LFO Offset"
+     && unit==="deg" && period===360 && low===0 && high===360;
+   let raw;
+   if (linear) {
+     const phase = ((cur-lo)/(hi-lo) + delta/360) % 1;
+     raw = lo + (phase<0 ? phase+1 : phase)*(hi-lo);
+   } else raw=rawForDisplay(p,target,"bounded");
+   if(!Number.isFinite(raw))return stop("unreadable target");
+   const got=linear ? target : displayOf(p,raw);
+   if(!Number.isFinite(got))return stop("unreadable target");
+   const err=Math.abs(got-target);
+   const note=err>(unit==="ms"?0.05:period/3600)?"partial · "+(+err.toFixed(2))+unitSym(l)+" short":"";
+   // Native LFO Offset targets follow host tempo by signal, so offline renders track tempo changes.
+   const sync=linear && TEMPO_SYNCED.test(l.cand.cls) && !l.customMs && l.cycleBeats>0
+     ? [1,(cur-lo)/(hi-lo),delta/(360*tempo)] : null;
+   x=l.plan={sync,key,at:Date.now(),pid:f.pid,mod:Math.max(-1,Math.min(1,(raw-cur)/(hi-lo))),delta:unit==="ms"?got-base:delta+got-target,note};
+  }
+  l.note=x.note;
+  if(Math.abs(x.mod)<1e-8){stop(x.note);return;}
+  // The correction stays applied (it's right at the rate last read); the row only warns.
+  l.warn=rateAutomated(l)?RATE_AUTO:"";
+  const job={...x,l,serial:l.checkSerial};
+  if(queue)queue.push(job);else sendPlan(job);
+ }catch(e){stop("read failed · rescan");}
+}
+
+function restoreLink(l) { slotFree(l); l.lastDelta = 0; }
+
+function restoreAllLinks() { if(comparing){slotFree(comparing.l);comparing=null;} links.forEach(l => restoreLink(l)); }
+
+function displayStr(ppath, raw) {
+  L.path = ppath;
+  return str((apiCalls++,L.call("str_for_value", raw)));
+}
+function displayOf(ppath, raw) {
+  const s = displayStr(ppath, raw).replace(/−/g, "-").replace(",", ".");
+  if(!/^[+\-]?\d/.test(s.trim()) || /\d\s*\//.test(s))return NaN;
+  const m = s.match(/-?\d+(\.\d+)?/);
+  return m ? parseFloat(m[0]) : NaN;
+}
+
+// Find the raw value whose display shows `target` (phase targets wrap).
+// Native devices whose linear LFO Offset is driven from host tempo (RC7 adds Auto Filter and Shifter).
+const TEMPO_SYNCED = /AutoPan|AutoFilter|Shifter/;
+const rawMemo = new Map();
+function rawForDisplay(ppath, target, unit) {
+  const mk = ppath + "|" + target + "|" + unit, m0 = rawMemo.get(mk);
+  if (m0 && Date.now() - m0.at < 20000) return m0.raw;
+  const raw = rawForDisplayUncached(ppath, target, unit);
+  if (rawMemo.size > 256) rawMemo.clear();
+  rawMemo.set(mk, { raw, at: Date.now() });
+  return raw;
+}
+function rawForDisplayUncached(ppath, target, unit) {
+  L.path = ppath;
+  const lo = num((apiCalls++,L.get("min"))), hi = num((apiCalls++,L.get("max")));
+  const quant = num((apiCalls++,L.get("is_quantized"))) !== 0;
+  const dlo = displayOf(ppath, lo), dhi = displayOf(ppath, hi);
+  if (isNaN(dlo) || isNaN(dhi)) return null;
+  if (unit === "deg" || unit === "pct") {
+    const period = unit === "deg" ? 360 : 100;
+    const lowD = Math.min(dlo, dhi);
+    target = lowD + (((target - lowD) % period) + period) % period;
+    if (target > Math.max(dlo, dhi)) target -= period;
+  }
+  target = Math.min(Math.max(target, Math.min(dlo, dhi)), Math.max(dlo, dhi));
+  if(quant && hi-lo>128)return null;
+  if (quant) {
+    let best = null, bestErr = Infinity;
+    for (let v = lo; v <= hi; v++) {
+      const e = Math.abs(displayOf(ppath, v) - target);
+      if (e < bestErr) { bestErr = e; best = v; }
+    }
+    return best;
+  }
+  const inc = dhi >= dlo;
+  let a = lo, b = hi, hit = null;
+  for (let k = 0; k < 18; k++) {
+    const mid = (a + b) / 2;
+    const v=displayOf(ppath,mid);if(!Number.isFinite(v))return null;if(v===target){hit=mid;break;}
+    if ((v < target) === inc) a = mid; else b = mid;
+  }
+  // Some plug-ins only show (and use) whole steps, e.g. 1°. Bisection then ends on the
+  // boundary between two steps, where the plug-in may round either way. Choose the
+  // step nearest the target and aim for the middle of it.
+  const da = displayOf(ppath, hit === null ? a : hit), db = displayOf(ppath, hit === null ? b : hit);
+  if (!Number.isFinite(da) || !Number.isFinite(db)) return hit === null ? (a + b) / 2 : hit;
+  const want = Math.abs(da - target) <= Math.abs(db - target) ? da : db;
+  const s = inc ? 1 : -1, f = x => s * displayOf(ppath, x), w = s * want;
+  const edge = strict => { // first raw whose display reaches (or passes) want
+    let x = lo, y = hi;
+    for (let k = 0; k < 20; k++) { const m = (x + y) / 2, v = f(m); if (!Number.isFinite(v)) return NaN; if (strict ? v > w : v >= w) y = m; else x = m; }
+    return y;
+  };
+  const left = edge(false), right = edge(true);
+  if (!Number.isFinite(left) || !Number.isFinite(right) || right <= left) return hit === null ? (a + b) / 2 : hit;
+  const mid = (left + right) / 2;
+  // A continuous display has a tiny step; the centre is then the old answer to within rounding.
+  return displayOf(ppath, mid) === want ? mid : (hit === null ? (a + b) / 2 : hit);
+}
+
+function linkFor(path) {
+ if(selected && selected.path===path && menuIds.length) return links.find(l=>l.path===path && l.paramIdx===selParam)||null;
+ return links.find(l=>l.path===path)||null;
+}
+function representative(path){
+ const a=links.filter(l=>l.path===path);
+ return a.find(l=>l.note || l.missing) || a[0] || null;
+}
+
+function saveLinks(force) {
+  const clean = links.map(l => ({
+    path: l.path, devName: l.devName, trackName: l.trackName, paramIdx: l.paramIdx, fp:l.fp, customMs:l.customMs,customBeats:l.customBeats,period:l.period,
+    paramName: l.paramName, mode: l.mode, cycle: l.cycle, rate: l.rate || null, origin: l.origin,
+  }));
+  const s = encodeURIComponent(JSON.stringify({ v: 3, preset, auto: autoOn ? 1 : 0, ignore, filter: filterMode, sort: sortMode, links: clean }));
+  if (s === lastSaved && !force) return;
+  lastSaved = s;
+  outlet(OUT_STORE, s);
+}
+
+// ---------------------------------------------------------------- view model
+
+function unitSym(l) { const u = MODES[l.mode].unit; return u === "ms" ? " ms" : u === "deg" ? "°" : "%"; }
+function signed(v, l) { return (v < -0.05 ? "−" : v > 0.05 ? "+" : "±") + Math.abs(v).toFixed(1) + unitSym(l); }
+function cycleText(l) {
+  if (MODES[l.mode].unit === "ms") return "";
+  if(l.customMs || l.customBeats) return l.customMs ? l.customMs+" ms" : l.customBeats+" beats";
+  if (l.cycle !== CYCLE_AUTO) return CYCLE_LABELS[l.cycle];
+  const b = l.cycleBeats;
+  if (!(b > 0)) return "";
+  const names = { 0.0625: "1/64", 0.125: "1/32", 0.25: "1/16", 0.5: "1/8", 1: "1/4", 2: "1/2" };
+  if (names[b]) return names[b];
+  if (Math.abs(b % barBeats) < 1e-9) return (b / barBeats) + (b === barBeats ? " bar" : " bars");
+  return +b.toFixed(3) + " beats";
+}
+
+// ---- latency sources: which devices each latency pushes early
+function needsFix(c) { return !ignoredIds[c.id] && c.synced && c.isOn && c.upstream > 0 && !(c.prof && c.prof.kind === "compensated" && !linkFor(c.path)); }
+function earlyList() { return allCands.filter(needsFix); }
+// synced devices this latency pushes early (ones that actually have a timing control to get wrong)
+function pushedBy(srcId) {
+  return earlyList().filter(c => c.src && c.src.indexOf(srcId) >= 0 &&
+    (linkFor(c.path) || (c.prof && c.prof.kind !== "none")));
+}
+function isFixed(c) { const l=representative(c.path);return !!(isActive&&!otherFixer&&l&&!l.missing&&!l.note&&!(comparing&&comparing.l.path===c.path)); }
+
+function sourceRowView(c, SR) {
+  const hit = pushedBy(c.id);
+  const fixed = hit.filter(isFixed).length;
+  let st, txt;
+  const nd = hit.length + " device" + (hit.length > 1 ? "s" : "");
+  if (!hit.length) { st = "intime"; txt = "nothing synced after"; }
+  else if (fixed === hit.length) { st = "fixed"; txt = nd + " · applied"; }
+  else { st = "early"; txt = nd + " · " + (hit.length - fixed) + " not fixed"; }
+  return { t: c.trackName, d: c.devName, ms: +(c.ownLatency / SR * 1000).toFixed(2), smp: c.ownLatency, st, txt,
+           sel: !!(selected && selected.path === c.path), auto: false };
+}
+
+function sourceSideView(SR) {
+  const total = rows.reduce((m, c) => m + c.ownLatency, 0);
+  if (!selected) return { title: "", sub: "", primary: "",
+    text: rows.length ? rows.length + " device" + (rows.length > 1 ? "s" : "") + " add latency. Click one to see which synced devices it pushes early."
+                      : "Nothing in this Set adds latency." };
+  const c = rows.find(x => x.path === selected.path);
+  if (!c) return { title: selected.devName, sub: selected.trackName, text: "This device is gone.", primary: "" };
+  const hit = pushedBy(c.id);
+  const ms = fmtMs(c.ownLatency / SR * 1000);
+  let text = "Adds " + ms + " (" + c.ownLatency + " samples). ";
+  if (!hit.length) text += "Nothing tempo-synced is after it, so it causes no timing problem.";
+  else text += "Pushes early: " + hit.map(x => x.devName + (isFixed(x) ? " ✓" : "")).join(", ") + ". A low-latency mode or freezing this track would shrink that.";
+  return { title: c.devName, sub: (links.filter(l=>l.path===c.path).length||0)+" linked · "+c.trackName, text, primary: "", show: true };
+}
+
+function rowView(c, SR) {
+  const ms = c.upstream / SR * 1000;
+  const l = representative(c.path);
+  let st, txt;
+  if(ignoredIds[c.id]&&!l){st="off";txt="ignored";}
+  else if (!c.isOn) { st = "off"; txt = "device is off"; }
+  else if(c.routeIssue){st="warn";txt=c.routeIssue;}
+  else if(l && (!isActive||otherFixer||comparing&&comparing.l.path===c.path)){st="off";txt="paused";}
+  else if (l && l.missing) { st = "warn"; txt = "linked device not found"; }
+  else if (l && l.note === "mapped to a macro") { st = "warn"; txt = l.paramName + " is mapped to a macro"; }
+  else if (l && l.note === "limit") { st = "warn"; txt = "over " + MOD_SLOTS + " links"; }
+  else if (l && l.note === "free") { st = "free"; txt = "free-running"; }
+  else if (l && l.note === "cycle?") { st = "warn"; txt = "set the cycle length"; }
+  else if(l && l.note){st="warn";txt=l.note;}
+  else if (l && l.warn && c.upstream > 0) { st = "warn"; txt = signed(l.lastDelta || 0, l) + " · rate automated"; }
+  else if (l) { st = c.upstream > 0 ? "fixed" : "intime"; txt = c.upstream > 0 ? l.paramName + " " + signed(l.lastDelta || 0, l) : "in time · linked"; }
+  else if (c.upstream <= 0) { st = "intime"; txt = "in time"; }
+  else if (c.prof && c.prof.kind === "compensated") { st = "intime"; txt = "in time · aligned by Live"; }
+  else if (c.suggest) { st = "suggest"; txt = "try " + c.suggest.phaseName + "?"; }
+  else if (c.prof && c.prof.kind === "known") { st = "early"; txt = autoOn ? "not linked" : "auto-link is off"; }
+  else if (c.syncWhy && c.prof && c.prof.kind !== "guess") { st = "nofix"; txt = "synced · no offset control"; }
+  else if (c.synced) { st = "nofix"; txt = "no timing control found"; }
+  else { st = "nofix"; txt = "—"; }
+  return { t: c.trackName, d: c.devName, ms: +ms.toFixed(2), smp: c.upstream, st, txt,
+           sel: !!(selected && selected.path === c.path), auto: !!(l && l.origin === "auto"), nw: newAt[c.id] ? 1 : 0 };
+}
+
+// the devices whose latency puts this one early, by name
+function aheadNames(c) {
+  const seen = [];
+  (c.src || []).forEach(id => {
+    const d = allOrder.find(x => x.id === id);
+    const nm = d ? d.devName.split(" › ").pop() : "";
+    if (nm && seen.indexOf(nm) < 0) seen.push(nm);
+  });
+  return seen.length ? seen.join(", ") : "unknown";
+}
+
+function sideView(SR) {
+  if (otherFixer) return { title: "", sub: "", text: "Another PDC Fixer is already correcting this Set (" + otherFixer + "). This one is standing by, so corrections aren't applied twice.", primary: "" };
+  if (!selected) return { title: "", sub: "", text: flash || "Click a device in the list to get its controls: Link, Hold: bypass, Show in Live.", primary: "", legend: !flash };
+  const c = allCands.find(x => x.path === selected.path);
+  if (!c) return { title: selected.devName, sub: selected.trackName, text: "This device is gone.", primary: "" };
+  const l = linkFor(c.path);
+  const ms = fmtMs(c.upstream / SR * 1000);
+  let text, primary = "Link";
+  if (l) {
+    primary = "Unlink";
+    const how = l.origin === "auto" ? "Auto-linked" : l.origin === "accepted" ? "Linked (tried by ear)" : "Linked";
+    const cyc = cycleText(l);
+    if (l.note === "free") text = how + " to " + l.paramName + ". Its LFO is free-running, not synced, so there's nothing to line up.";
+    else if (l.note === "cycle?") text = how + " to " + l.paramName + ", but the cycle length can't be read from the device. Choose it below.";
+    else if (l.note === "off") text = "The device is off. " + how + " to " + l.paramName + ".";
+    else if (l.note === "limit") text = "PDC Fixer can correct up to " + MOD_SLOTS + " devices at once. Unlink one you don't need.";
+    else if (l.warn === RATE_AUTO && !l.note) text = "The LFO rate is automated. " + signed(l.lastDelta || 0, l) + " fits the last rate read; other rates can be off. Check by ear.";
+    else if (l.note) text = l.paramName+" · "+l.note+" · requested "+ms;
+    else text = how + " to " + l.paramName + (cyc ? " · " + cyc + (l.cycle === CYCLE_AUTO ? " cycle from the device" : " cycle") : "") +
+      ". " + (c.upstream > 0 ? "Modulating " + signed(l.lastDelta || 0, l) + " to cancel " + ms + "." : "Nothing with latency is ahead of it.");
+  } else if (c.suggest) {
+    // A guess can be wrong: some "phase" knobs only spread left and right. Say how to check first.
+    primary = "Link it";
+    text = "Possible fix, not confirmed. Play, hold the try button, and link it only if the pulse lands in time.";
+  } else if (c.upstream > 0 && c.prof && c.prof.kind === "compensated") {
+    text = "In time. " + ms + " of latency is ahead of it, but Live already lines up its modulators' output with the audio, so it needs no correction.";
+  } else if (c.upstream > 0 && c.prof && c.prof.kind === "known" && c.prof.phaseIdx >= 0) {
+    // one of Live's own devices that you unlinked: AUTO-LINK leaves it alone until you link it again
+    text = ms + " early, not linked. Press Link to correct it with " + c.prof.phaseName + ". Latency ahead: " + aheadNames(c) + ".";
+  } else if (c.upstream > 0 && c.syncWhy && c.prof && c.prof.kind !== "guess") {
+    text = ms + " early (" + c.syncWhy + "), no offset knob to correct it. Latency ahead: " + aheadNames(c) + ".";
+  } else if (c.upstream > 0) {
+    text = "Runs " + ms + " early" + (c.prof && c.prof.why ? "; " + c.prof.why : "") +
+      ". Choose a phase or offset parameter below and Link, or move the device earlier.";
+  } else text = "In time: nothing with latency is ahead of it.";
+  if(ignoredIds[c.id]&&!l)text="Ignored · "+ms+" upstream. Link "+(c.prof&&c.prof.phaseName||"a knob")+" or choose Enable.";
+  if(c.routeIssue)text=c.routeIssue+" · check routing.";
+  if(l && MODES[l.mode].unit!=="ms" && !l.note && !l.warn && l.lastDelta && l.plan && Math.abs(l.plan.mod)>0.5)text="Large phase shift · check automation near wrap. "+text;
+  if (flash) text = flash;
+  // Compare: hold to hear it without its correction, or to try the chosen knob before linking
+  let cmp = "";
+  if (isActive && !otherFixer && c.isOn && c.upstream > 0) {
+    if (l && !l.missing && !l.note) cmp = "Hold: bypass";
+    else if (!l && selParam >= 0 && !(c.prof && c.prof.kind === "compensated")) cmp = "Hold: try";
+  }
+  if (comparing && comparing.l.path === c.path)
+    text = comparing.temp ? "Trying " + (c.suggest && selParam === c.suggest.phaseIdx ? c.suggest.phaseName : "the chosen knob") + " while held. Does the wobble land on the beat now?"
+                          : "Correction off while held. Let go to put it back.";
+  return { title: c.devName, sub: (links.filter(l=>l.path===c.path).length||0)+" linked · "+c.trackName, text, primary, show: true, cmp, cmpOn: !!(comparing && comparing.l.path === c.path) };
+}
+
+const HELP = [
+  {title:"0.4.0 · test build",text:"Numbers estimate latency. Applied means a command was sent. Verify the sound. Select a different parameter and Link to add a second correction. Options > Next link cycles through targets."},
+  {title:"Options",text:"Pick rate, then choose a division parameter. For custom timing enter a number beside Options, then Set beats or Set ms. Set period defines a full turn in knob units. Save profile remembers one link in this Set."},
+  { title: "Why \"early\"?",
+    text: "A plug-in with latency makes the audio late. Live delays the other tracks so the audio lines up, but a synced LFO after the plug-in follows Live's clock, not the late audio, so its pattern runs ahead of the beat by the latency. PDC Fixer moves it back." },
+  { title: "Views (menu above the list)",
+    text: "Needs attention: what you can act on. Early only: synced and behind latency. Synced FX: all tempo-synced devices. Linked: saved targets. Track: the last track you selected. Latency sources: what adds the latency." },
+  { title: "Using it",
+    text: "Click a row for details; double-click shows it in Live. Hold Bypass to hear a device without its correction, or Try to hear a knob before linking it. Click the summary line to see what needs attention. ↻ re-reads the whole Set." },
+];
+function trackNameOf(id) {
+  if (!id) return "";
+  const c = allOrder.find(x => x.trackId === id);
+  if (c) return c.trackName;
+  try { return str((apiCalls++,new LiveAPI("id " + id).get("name"))); } catch (e) { return ""; }
+}
+function helpView() {
+  const h = HELP[helpPage - 1];
+  return { title: h.title, sub: "Help " + helpPage + " of " + HELP.length, text: h.text, primary: "", help: helpPage, helpN: HELP.length };
+}
+
+function render() {
+  if (!initialized) return;
+  const SR = sampleRate || 48000;
+  const early = allCands.filter(needsFix);
+  const fixed = early.filter(isFixed).length;
+  const sugg = early.filter(c => c.suggest && !representative(c.path)).length;
+  const fixable = early.filter(c => representative(c.path) || c.suggest || (c.prof && c.prof.kind === "known")).length;
+  const maxMs = early.reduce((m, c) => Math.max(m, c.upstream / SR * 1000), 0);
+  const model = {
+    rows: rows.map(c => filterMode === 3 ? sourceRowView(c, SR) : rowView(c, SR)), active: isActive && !otherFixer, standby: !!otherFixer, auto: autoOn, filter: filterMode,
+    reads:scanReads,wall:scanWall,peakTick,changed:dirtyCount,
+    sr: Math.round(SR), bpm: +tempo.toFixed(2), scan: scanMs, scanPeak: Math.round(scanPeak), slices: scanSlices, slice: sliceLongest, devs: allOrder.length,
+    scanning: !snap || snapBad, progress, err: scanErr, slow: slowStep.ms + " ms at " + slowStep.where,
+    early: early.length, fixable, fixed, sugg, open: fixable - fixed - sugg, max: +maxMs.toFixed(2),
+    side: helpPage ? helpView() : filterMode === 3 && !otherFixer ? sourceSideView(SR) : sideView(SR),
+    counts, sort: sortMode, attn: counts[F_ATTN] || 0, notice: notice ? notice.text : "", noticeGood: !!(notice && notice.good),
+    trackSel: !!selTrackId, trackName: trackNameOf(selTrackId),
+  };
+  // Rows go to the panel one message each, then the rest: one message holding hundreds of rows
+  // (big Sets) is more than Max passes on, and the panel would never update.
+  const rowsJ = model.rows.map(r => encodeURIComponent(JSON.stringify(r)));
+  model.rows = null; model.nrows = rowsJ.length;
+  const head = encodeURIComponent(JSON.stringify(model));
+  const key = head + "|" + rowsJ.join("|");
+  if (key === lastView) return;
+  lastView = key;
+  for (let i = 0; i < rowsJ.length; i++) if (rowsJ[i] !== sentRows[i]) outlet(OUT_VIEW, ["row", i, rowsJ[i]]);
+  sentRows = rowsJ;
+  outlet(OUT_VIEW, ["model", head]);
+  const show = filterMode !== 3 && !helpPage && !otherFixer && !!(selected && allCands.some(x => x.path === selected.path));
+  if (show !== menusShown) {
+    menusShown = show;
+    ["pmenu", "mode", "cycle","options","amount"].forEach(v => outlet(OUT_PATCHER, ["script", show ? "show" : "hide", v]));
+  }
+}
+
+// ---------------------------------------------------------------- helpers
+
+function guard(what, fn) {
+  try { fn(); }
+  catch (e) { flash = "Error (" + what + "): " + e; post("PDC Fixer error (" + what + "): " + e + "\n"); lastView = ""; render(); }
+}
+function safeCount(path, child) {
+  L.path = path;
+  if (Number(L.id) === 0) return 0;
+  try { return (apiCalls++,L.getcount(child)) || 0; } catch (e) { return 0; }
+}
+function str(v) { return Array.isArray(v) ? v.join(" ") : String(v); }
+function num(v) { const n = Number(Array.isArray(v) ? v[0] : v); return isNaN(n) ? 0 : n; }
+function clampInt(v, a, b) { return Math.max(a, Math.min(b, Math.round(Number(v)) || 0)); }
+function fmtMs(ms) { return (ms < 10 ? ms.toFixed(2) : ms.toFixed(1)) + " ms"; }
+function routingName(v) {
+  // Live 12 wraps the route in an object named for the queried property.
+  try {
+    const data = Array.isArray(v) ? str(v) : v;
+    const obj = typeof data === "string" ? JSON.parse(data) : data;
+    if (obj && typeof obj.display_name === "string") return obj.display_name;
+    for (const key of Object.keys(obj || {})) {
+      const route = obj[key];
+      if (route && typeof route.display_name === "string") return route.display_name;
+    }
+  } catch (e) {}
+  return "";
+}

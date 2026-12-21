@@ -1,0 +1,23 @@
+# Built files and downloads (the zip goes on the GitHub Release page instead)
+Releases/
+Test builds/
+*.amxd
+*.zip
+
+# Private notes
+Orra Pump Pro message draft.md
+Discord post*.md
+
+# Test audio and renders
+tests/Audio/
+*.wav
+*.aif
+*.aiff
+
+# Mac and Python clutter
+.DS_Store
+__pycache__/
+*.pyc
+
+# Local benchmark data (not published)
+tests/Benchmark/
