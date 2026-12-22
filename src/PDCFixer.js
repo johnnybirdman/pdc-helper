@@ -7,7 +7,7 @@
 // moving knobs: the knob keeps the user's value, automation still works, and
 // when PDC Fixer is turned off or deleted the correction simply disappears.
 //
-// 1. Every 1.5 s it walks the Set (tracks, racks, groups, returns, Main) and
+// 1. Every 1.5 s (up to 4.5 s while nothing changes) it walks the Set (tracks, racks, groups, returns, Main) and
 //    works out how much latency sits upstream of every device: that is how
 //    early its tempo-synced LFO / sequencer runs against the audio.
 // 2. Auto-link: devices it knows (Auto Pan, Auto Filter, Shifter) are linked
@@ -236,6 +236,7 @@ let trackApi = null;
 function pollTrack(force) {
   if (!force && Date.now() - lastTrackPoll < 300) return;
   lastTrackPoll = Date.now();
+  if (snap) pollDevice();
   let id = "";
   try {
     if (!trackApi) trackApi = new LiveAPI("live_set view selected_track");
@@ -247,7 +248,7 @@ function pollTrack(force) {
   const me = allOrder.find(c => c.id === selfId);
   if (me && selTrackId === me.trackId) selTrackId = "";
   if (!id || id === "0" || (me && id === me.trackId)) return;
-  if (id !== selTrackId) { selTrackId = id; if (!force && filterMode === F_TRACK) refresh(); }
+  if (id !== selTrackId) { selTrackId = id; poke(); if (!force && filterMode === F_TRACK) refresh(); }
 }
 
 let entered=0, picking=false;
@@ -381,6 +382,7 @@ function anything() { flash = "Unknown message: " + messagename; lastView = ""; 
 function selectRow(i) {
   const c = rows[i];
   if (!c) return;
+  poke();
   if (!(selected && selected.path === c.path)) endCompare();
   flash = ""; helpPage = 0;
   picking=false;choice=null; draft={}; menuIds=[]; selected = { id:c.id, path: c.path, devName: c.devName, trackName: c.trackName };
@@ -559,9 +561,13 @@ function tickInner() {
     sweep = null;
     scanMs = sweepWork; sliceLongest = sweepLongest; scanSlices = sweepSlices;
     scanPeak = Math.max(scanPeak * 0.9, scanMs);
-    // in a very big Set, pause longer between sweeps so reading never takes more than ~1/5 of the time
+    // in a very big Set, pause longer between sweeps so reading never takes more than ~1/10 of the time
     // (the first sweep also reads every device's parameter names once, so it doesn't count)
-    nextSweepAt = Date.now() + (firstDone ? Math.max(SCAN_INTERVAL_MS, 4 * sweepWork) : SCAN_INTERVAL_MS);
+    // and while sweeps keep finding the same thing, the pause grows to 4.5 s; poke() cuts it short
+    const found = routeKey + allCands.map(c => c.id + (c.synced ? "s" : "") + (c.isOn ? "" : "o")).join();
+    calm = found === lastFound && !dirtyCount ? calm + 1 : 0; lastFound = found;
+    lastSweepEnd = Date.now(); lastWork = sweepWork;
+    nextSweepAt = lastSweepEnd + (firstDone ? Math.max(SCAN_INTERVAL_MS * [1, 1, 2, 3][Math.min(calm, 3)], 9 * sweepWork) : SCAN_INTERVAL_MS);
     firstDone = true;
     scanErr = ""; progress = "";
     scanReads=apiCalls-scanStartCalls; scanWall=Date.now()-scanStartTime;
@@ -573,6 +579,15 @@ function* backgroundScan(){
   yield* gather();
   finishing=true;
   try { yield* finishSteps(); } finally {finishing=false;}
+}
+
+let calm = 0, lastFound = "", lastSweepEnd = 0, lastWork = 0;
+// something was selected, added or removed: don't sit out a long pause
+function poke() { calm = 0; if (!sweep) nextSweepAt = Math.min(nextSweepAt, lastSweepEnd + Math.max(500, 4 * lastWork)); }
+let appointed = "";
+function pollDevice() {
+  const a = str((apiCalls++, apiFor(songId).get("appointed_device")));
+  if (a !== appointed) { appointed = a; poke(); }
 }
 
 // start a new sweep at the next tick (dropping one in progress)
@@ -799,6 +814,7 @@ function* gather() {
     dlog("TEST " + c.devName + " cls=" + c.cls + " on=" + c.isOn + " own=" + c.ownLatency + " up=" + c.upstream + " why=" + c.syncWhy + " synced=" + c.synced +
       " prof=" + (c.prof && c.prof.kind) + " sw=" + (si ? si.sw.map(x => x.nm).join("/") : "-") + " amt=" + (si ? si.amt.length : "-"));
   });
+  links.forEach(l => { if (l.runtime) l.runtime.split(",").forEach(id => { apiSeen[id] = 1; }); });   // still read between sweeps
   Object.keys(apis).forEach(id => { if (!apiSeen[id]) { release(apis[id]); delete apis[id]; } });
   snap = { all, others, SR };
 }
@@ -872,6 +888,7 @@ function* finishSteps() {
     if(comparing && comparing.l===l)return;
     if(!isActive||otherFixer||!l.cand.isOn){restoreLink(l);l.note="off";return;}
     applyLink(l,queue);
+    l.automated=l.slot>=0&&isAutomated(l);
   };
   for(const l of links){yield;prepare(l);}
   queue.sort((a,b)=>Number(a.l.origin==="auto")-Number(b.l.origin==="auto"));
@@ -984,6 +1001,22 @@ function nativeState(l){
  }catch(e){return "";}
 }
 let idleUntil=0;
+// Reading every linked effect 66 times a second cost about a tenth of a CPU core with nothing going on.
+// While things are steady it looks every 60 ms; any change (tempo, a knob, play) or an automated
+// control brings back the full rate.
+const STEADY_MS=60, QUICK_MS=15, QUICK_FOR=2000;
+let quickUntil=0;
+const planKey=l=>(l.plan?l.plan.key:"")+"|"+l.note+"|"+l.lastDelta;
+// the light check for steady times: just the values the correction is worked out from. Everything else
+// (is it still the same device, on, unmapped) is looked at in full once a second and in every sweep.
+const FULL_MS=1000;
+function valuesOf(l){
+ if(!l.runtime||!(l.slot>=0)||l.note&&!/^partial/.test(l.note))return "";
+ return [playEpoch,tempo,barBeats,l.correctionMs,l.runtime].concat(l.runtime.split(",").map(id=>num((apiCalls++,apiFor(id).get("value"))))).join();
+}
+function isAutomated(l){
+ return !!l.runtime && l.runtime.split(",").some(id=>num((apiCalls++,apiFor(id).get("automation_state")))===1);
+}
 function fastUpdate(){
  const now=Date.now();
  if(now-lastPing>=500){
@@ -994,24 +1027,33 @@ function fastUpdate(){
    if(leader!==otherFixer){otherFixer=leader;refresh();}
   }
  }
- if(!isActive||otherFixer||!snap||snapBad||!links.length||now-lastFast<15)return;
+ if(!isActive||otherFixer||!snap||snapBad||!links.length)return;
+ const quick=now<quickUntil||!!comparing||links.some(l=>l.automated);
+ if(now-lastFast<(quick?QUICK_MS:STEADY_MS))return;
  lastFast=now;
  readTransport(apiFor(songId));
  if(!playingNow && now<idleUntil && !comparing)return;
  idleUntil=playingNow?0:now+75;
  const bpm=num((apiCalls++,apiFor(songId).get("tempo")));
  const changed=bpm>0&&bpm!==tempo;
- if(changed)tempo=bpm;
+ if(changed){tempo=bpm;quickUntil=now+QUICK_FOR;}
  let redraw=changed;
  const activeLinks=links.filter(l=>l.correctionMs && l.cand && l.cand.isOn && l.note!=="limit");
  const n=activeLinks.length;
- for(let k=0;k<Math.min(2,n);k++){
+ for(let k=0;k<Math.min(quick?2:Math.max(2,Math.ceil(n/8)),n);k++){
   const l=activeLinks[cursor++%n];
   if(!l.cand||!l.cand.isOn||!l.correctionMs||l.note==="limit"||comparing&&comparing.l===l)continue;
   const old=l.note,prev=l.lastDelta;
+  if(!quick){
+   const v=valuesOf(l);
+   if(v&&v===l.calmStamp&&now-l.fullAt<FULL_MS)continue;
+   l.calmStamp=v;l.fullAt=now;
+  }
   const stamp=nativeState(l);
   if(stamp && stamp===l.fastStamp)continue;
+  const was=planKey(l);
   applyLink(l);
+  if(was!==planKey(l))quickUntil=now+QUICK_FOR;
   l.fastStamp=stamp;
   if(old!==l.note||prev!==l.lastDelta)redraw=true;
  }

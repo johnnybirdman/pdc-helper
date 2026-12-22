@@ -639,6 +639,31 @@ console.log('LiveAPI objects are kept and reused, never dropped');
   check(global.apiMade === n1, 'repeated inserts and deletes make no new objects (' + (n1 - n0) + ' the first time, then ' + (global.apiMade - n1) + ')');
   check(Math.abs(off() - before) < 0.01, 'Auto Pan correction unchanged after the edits (' + off().toFixed(2) + ')');
 }
+console.log('pacing: calm when nothing changes, quick when something does');
+{
+  let skew = 3600000;   // later than the last section's clock ever got
+  const realNow = Date.now; Date.now = () => realNow() + skew;
+  const pan = dev('Auto Pan P', 'AutoPan2', 0, autoPan()), knob = pan.parameters[6];
+  const tr = { id: 'TPC', name: 'Pace', group_track: ['id', 0], sends: [0], devices: [dev('Lim', 'Limiter', 480), pan] };
+  set.tracks.push(tr); set.is_playing = 1; set.tempo = 120; A.active(1); for (let i = 0; i < 3; i++) A.scan();
+  const run = ms => { for (let t = 0; t < ms; t += 10) { skew += 10; A.tick(); } };
+  const cost = ms => { const n = A.reads; run(ms); return (A.reads - n) / ms * 1000; };
+  const until = (f, max = 10000) => { let t = 0; while (!f() && t < max) { skew += 10; A.tick(); t += 10; } return t; };
+  run(15000); const calm = cost(9000);
+  knob.value = 90; const fix = until(() => Math.abs(eff(knob) - 75.6) < 0.1);
+  check(fix <= 250, 'a moved knob is corrected again within ' + fix + ' ms');
+  const quick = cost(1000);
+  check(quick > calm * 1.5, 'and it checks faster for a while: ' + quick.toFixed(0) + ' reads/s, ' + calm.toFixed(0) + ' when calm');
+  run(12000); set.tempo = 60; const bpm = until(() => Math.abs(eff(knob) - 82.8) < 0.1);
+  check(bpm <= 250, 'a tempo change is followed within ' + bpm + ' ms'); set.tempo = 120; run(12000);
+  tr.devices[0].latency_in_samples = 960; const late = until(() => Math.abs(eff(knob) - 61.2) < 0.1);
+  check(late > 0 && late <= 5500, 'changed latency is noticed by itself within 5.5 s, however calm (' + late + ' ms)');
+  run(12000); tr.devices[0].latency_in_samples = 480; set.appointed_device = ['id', pan.id]; const poked = until(() => Math.abs(eff(knob) - 75.6) < 0.1);
+  check(poked <= 1500, 'and sooner when a device is selected (' + poked + ' ms)');
+  knob.automation_state = 1; run(12000); const auto = cost(9000);
+  check(auto > calm * 1.5, 'an automated control keeps the full rate (' + auto.toFixed(0) + ' reads/s)');
+  set.tracks.splice(set.tracks.indexOf(tr), 1); set.is_playing = 0; for (let i = 0; i < 2; i++) A.scan(); Date.now = realNow;
+}
 // RC5 stress and cache invalidation. Use a fresh process via --stress.
 console.log(fails ? fails + ' FAILED' : 'all passed');
 process.exit(fails ? 1 : 0);

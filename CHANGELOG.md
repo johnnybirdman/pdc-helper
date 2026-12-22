@@ -2,6 +2,11 @@
 
 All notable changes to PDC Fixer. Newest first. Version numbers follow MAJOR.MINOR.PATCH; while the version is below 1.0, PDC Fixer is still early and things may change between releases.
 
+## 0.4.2 (2026-12-21)
+
+* **Much lower CPU use.** PDC Fixer re-read every linked device and rescanned the Set at full speed even when nothing was changing. It now checks lightly while things are steady, and goes back to full speed when you move a control, change the tempo or automate a linked control. In a small test Set in the Live 13 beta on a Mac, it went from about 20% to about 7% of one CPU core during playback.
+* Newly added latency can take about 5 seconds to be noticed while the Set has been sitting still, or longer in a very big Set. Selecting a device or track makes it look sooner, and ↻ rescans right away.
+
 ## 0.4.1 (2026-12-21)
 
 * **No more long freezes after big track edits.** Duplicating or deleting many tracks at once could freeze Live for 10–30 seconds with PDC Fixer in the Set, even bypassed, and it got worse the longer the Set was open. PDC Fixer now reuses its connections to Live instead of leaving old ones behind. In a 33-track test Set, duplicating 26 tracks went from 13.9 s to 8.9 s (8.0 s without PDC Fixer).
