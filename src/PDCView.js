@@ -1,9 +1,9 @@
-const VERSION = "0.4.2";
+const VERSION = "0.5.0";
 const DIAG = false;
-// PDC Fixer — panel (v8ui). Draws the device list and the side panel from the
+// PDC Helper — panel (v8ui). Draws the device list and the side panel from the
 // model PDCFixer.js sends ("model <uri-encoded JSON>") and sends clicks back:
 // uiselect i (-1 = none), uishow i, uiauto, uifilter n, uisort, uihelp [n],
-// compare 1|0 (a hold), cmd link|unlink|rescan|show.
+// uitest ask|go|stop|link|close, compare 1|0 (a hold), cmd link|unlink|rescan|show.
 // The three menus in the side panel are umenu objects placed over this view.
 
 mgraphics.init();
@@ -21,7 +21,7 @@ const C = {
   faint: [0.36, 0.36, 0.38, 1], sel: [0.17, 0.22, 0.29, 1], hover: [0.13, 0.13, 0.14, 1],
   amber: [1.0, 0.69, 0.23, 1], green: [0.36, 0.82, 0.52, 1], blue: [0.42, 0.7, 1.0, 1],
   red: [1.0, 0.42, 0.38, 1], btn: [0.24, 0.24, 0.25, 1], btnHi: [0.3, 0.3, 0.32, 1],
-  track: [0.2, 0.2, 0.21, 1],
+  track: [0.2, 0.2, 0.21, 1], purple: [0.82, 0.6, 1.0, 1],
 };
 const ST = { fixed: C.green, intime: C.faint, suggest: C.blue, early: C.amber, nofix: C.faint,
              warn: C.red, free: C.faint, off: C.faint };
@@ -117,7 +117,7 @@ function paint() {
   const W = mgraphics.size[0], H = mgraphics.size[1];
   hits = [];
   rect(0, 0, W, H, C.bg);
-  if (!M) { font(false, 10); text("PDC Fixer — scanning the Set…", 12, 20, C.dim); return; }
+  if (!M) { font(false, 10); text("PDC Helper — scanning the Set…", 12, 20, C.dim); return; }
   paintList(H);
   paintSide(W, H);
 }
@@ -149,7 +149,7 @@ function paintList(H) {
       : M.filter === 3 ? "Nothing in this Set adds latency."
       : M.filter === 4 ? "Nothing needs attention."
       : M.filter === 5 ? "Nothing is linked yet."
-      : M.filter === 6 ? (M.trackSel ? "No devices on " + (M.trackName || "that track") + "." : "Select a track in Live, then come back to PDC Fixer.")
+      : M.filter === 6 ? (M.trackSel ? "No devices on " + (M.trackName || "that track") + "." : "Select a track in Live, then come back to PDC Helper.")
       : "No tempo-synced devices or plug-ins found.";
     text(empty, 20, HEAD_H + 22, M.filter === 4 && !M.scanning ? C.green : C.dim);
   }
@@ -193,7 +193,11 @@ function paintList(H) {
         x += 28;
       }
       font(false, 9);
-      text((pre === "✓ " ? "✓ " : "") + r.txt, x, y + 11, sc === C.faint ? C.dim : sc, LIST_W - SB_W - 6 - x);
+      // what's left after the nearest whole step goes beside it in its own colour, and never gets cut off
+      const rest = r.rest ? "· " + r.rest : "", room = LIST_W - SB_W - 6 - x - (rest ? tw(rest) + 4 : 0);
+      const main = fit((pre === "✓ " ? "✓ " : "") + r.txt, room);
+      text(main, x, y + 11, sc === C.faint ? C.dim : sc);
+      if (rest) text(rest, x + tw(main) + 4, y + 11, C.purple);
     }
     hit(0, y, LIST_W, ROW_H, ["uiselect", i]);
   }
@@ -234,9 +238,9 @@ function paintSide(W, H) {
   const x = SIDE_X, w = W - SIDE_X - 6;
   // header
   font(true, 11);
-  text("PDC FIXER", x, 14, C.text);
+  text("PDC HELPER", x, 14, C.text);
   font(false, 8.5);
-  text(VERSION, x + 60, 14, C.dim);
+  text(VERSION, x + 69, 14, C.dim);
   // auto-link pill
   const on = M.auto;
   const pw = 62, px = x + w - pw;
@@ -291,20 +295,22 @@ function paintSide(W, H) {
   let y = 67;
   if (s.title) {
     font(true, 10);
-    text(fitPath(s.title, w), x, y, C.text);
+    text(fitPath(s.title, s.canTest ? w - 64 : w), x, y, C.text);
+    if (s.canTest) button("Test this", x + w - 58, y - 10, 58, 14, ["uitest", "ask"]);
     y += 11;
     font(false, 8.5);
     text(s.sub, x, y, C.dim, w);
     y += 2;
   }
   font(false, 9);
-  const lines = wrap(s.text, w, s.help ? 6 : s.title ? (M.filter === 3 ? 6 : 2) : 6);
-  lines.forEach((ln, k) => text(ln, x, y + 11 + k * 11, s.title ? C.text : C.dim));
+  const lines = wrap(s.text, w, s.help ? 6 : s.title ? (M.filter === 3 || s.test ? 6 : s.note ? 1 : 2) : 6);
+  lines.forEach((ln, k) => text(ln, x, y + 11 + k * 11, s.test === "done" ? (s.good ? C.green : C.amber) : s.title ? C.text : C.dim));
+  if (s.note) text(s.note, x, y + 11 + lines.length * 11, C.purple, w);
 
   // colour key, in the space that's free while no device is selected
   if (s.legend && !s.title) {
     const keys = [[C.green, "corrected"], [C.amber, "needs a fix"], [C.blue, "possible fix"],
-                  [C.red, "problem"], [C.faint, "in time / can't fix"]];
+                  [C.red, "problem"], [C.faint, "in time / can't fix"], [C.purple, "nearest step"]];
     font(false, 8.5);
     keys.forEach(([c, label], k) => {
       const kx = x + (k % 2) * Math.floor(w / 2), ky = 116 + Math.floor(k / 2) * 13;
@@ -318,6 +324,11 @@ function paintSide(W, H) {
     const bw = (w - 6) / 2;
     if (s.help > 1) button("‹ Back", x, 152, bw, 15, ["uihelp", s.help - 1]); else button("Close", x, 152, bw, 15, ["uihelp", 0]);
     if (s.help < s.helpN) button("Next ›", x + bw + 6, 152, bw, 15, ["uihelp", s.help + 1]); else button("Close", x + bw + 6, 152, bw, 15, ["uihelp", 0]);
+  } else if (s.test) {
+    const b = s.test === "ask" ? (s.ready ? [["Start test", "go", "blue"], ["Cancel", "close"]] : [["Close", "close"]])
+      : s.test === "done" ? (s.canLink ? [["Link it", "link", "blue"], ["Close", "close"]] : [["Close", "close"]]) : s.test === "clean" ? [] : [["Stop", "stop"]];
+    const bw = (w - 6) / 2;
+    b.forEach((d, k) => button(d[0], x + k * (bw + 6), 149, bw, 15, ["uitest", d[1]], d[2]));
   } else if (s.title) {
     // up to three buttons: link/unlink, the hold-to-compare button, show in Live
     const btns = [];

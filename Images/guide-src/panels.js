@@ -1,6 +1,6 @@
 const fs=require('fs'),path=require('path')
 const root=path.join(__dirname,'../..')
-const test=fs.readFileSync(root+'/tests/run_tests.js','utf8').split("console.log('auto-link")[0]
+const test=fs.readFileSync(root+'/tests/run_tests.js','utf8').split("console.log('auto-link")[0].replace('globalThis.api={','globalThis.api={showTest(t){test=t&&{...t,cid:selected.id};lastView="";render()},')
 const draw=`
 let cmds=[],size=10;
 const graphics=new Proxy({size:[704,169]},{get(o,k){
@@ -16,6 +16,8 @@ function draw(name,menu=false){
 }
 A.uifilter(1);draw("overview");
 A.uiselect(rowOf("Auto Pan-Tremolo"));draw("selected");
+const early=lastModel().rows.find(r=>r.d==="Auto Pan-Tremolo").ms.toFixed(1);
+A.showTest({step:"done",linked:true,good:true,text:"The correction works. Without it: "+early+" ms early. With it: in time (0.0 ms off)."});draw("test");A.showTest(null);
 A.uiselect(rowOf("Shaper Plug"));draw("suggest");
 A.uiselect(-1);draw("menu",true)
 `

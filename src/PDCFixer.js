@@ -1,11 +1,11 @@
-// PDC Fixer — finds tempo-synced devices that run early because of plug-in
+// PDC Helper — finds tempo-synced devices that run early because of plug-in
 // latency upstream of them, and keeps them in time by offsetting a phase /
 // offset / delay parameter. Runs in a v8.codebox in a Max for Live audio
 // effect (Max 9 / Live 12+). The panel is drawn by PDCView.js (v8ui).
 //
 // Corrections are applied as parameter *modulation* (live.modulate~), not by
 // moving knobs: the knob keeps the user's value, automation still works, and
-// when PDC Fixer is turned off or deleted the correction simply disappears.
+// when PDC Helper is turned off or deleted the correction simply disappears.
 //
 // 1. Every 1.5 s (up to 4.5 s while nothing changes) it walks the Set (tracks, racks, groups, returns, Main) and
 //    works out how much latency sits upstream of every device: that is how
@@ -15,7 +15,7 @@
 //    device's own rate. Unknown plug-ins get a best-guess suggestion that the
 //    user accepts with one click (a wrong guess would change the sound).
 // 3. Linked parameters follow latency, tempo and rate changes. Parameters
-//    mapped to a macro are left alone. Only one PDC Fixer per Set is active.
+//    mapped to a macro are left alone. Only one PDC Helper per Set is active.
 //
 // Inlet: bang/init, active, sr, restore, uiselect, uiaccept, uiauto, uishow,
 //        uifilter, uisort, uihelp, compare, cmd (link|unlink|rescan|show),
@@ -88,7 +88,7 @@ let flash = "";             // one-off message for the side panel
 let profiles = {};          // device id -> { n, prof }
 let menusShown = null;
 let slots = [];             // slot -> { owner, pid, val } (what each live.modulate~ is doing)
-let otherFixer = "";        // another active PDC Fixer, if any
+let otherFixer = "";        // another active PDC Helper, if any
 let allOrder = [];
 
 // ---------------------------------------------------------------- messages
@@ -107,6 +107,7 @@ function init() {
   scanTask.repeat();
   rescanSoon();
   render();
+  probeCmd("hello");
 }
 
 function active(v) {
@@ -138,11 +139,11 @@ function restore(s) {
     }
     links.forEach(l => { if (l.cycle === undefined) l.cycle = 4; if (!l.origin) l.origin = "manual"; });
     lastSaved = s;
-  } catch (e) { post("PDC Fixer: could not restore links\n"); }
+  } catch (e) { post("PDC Helper: could not restore links\n"); }
   refresh();
 }
 
-function uiselect(i) {
+function uiselect(i) { if (testBusy()) return; test = null;
   guard("select", () => {
     i = Number(i);
     if (i < 0 || !rows[i]) { endCompare(); selected = null; flash = ""; refresh(); lastView = ""; render(); return; }
@@ -150,8 +151,8 @@ function uiselect(i) {
   });
 }
 // double-click a row: select it and show it in Live
-function uishow(i) { guard("show", () => { if (rows[Number(i)]) { selectRow(Number(i)); doShow(); } }); }
-function uiaccept(i) {
+function uishow(i) { if (testBusy()) return; test = null; guard("show", () => { if (rows[Number(i)]) { selectRow(Number(i)); doShow(); } }); }
+function uiaccept(i) { if (testBusy()) return; test = null;
   guard("accept", () => {
     selectRow(Number(i));
     const c = rows[Number(i)];
@@ -161,7 +162,7 @@ function uiaccept(i) {
     }
   });
 }
-function uiauto() {
+function uiauto() { if (testBusy()) return; test = null;
   guard("auto", () => {
     autoOn = !autoOn;
     if (!autoOn) {
@@ -172,7 +173,7 @@ function uiauto() {
     saveLinks(); refresh();
   });
 }
-function uifilter(i) {
+function uifilter(i) { if (testBusy()) return; test = null;
   endCompare();
   filterMode = arguments.length ? clampInt(i, 0, F_LAST) : (filterMode + 1) % 4;
   flash = ""; helpPage = 0;
@@ -184,9 +185,9 @@ function uifilter(i) {
   }
   saveLinks(true); refresh();
 }
-function uisort() { sortMode = sortMode ? 0 : 1; saveLinks(true); refresh(); }
+function uisort() { if (testBusy()) return; test = null; sortMode = sortMode ? 0 : 1; saveLinks(true); refresh(); }
 // help pages in the side panel: uihelp toggles, uihelp n opens page n (0 closes)
-function uihelp(n) {
+function uihelp(n) { if (testBusy()) return; test = null;
   endCompare();
   helpPage = arguments.length ? clampInt(n, 0, HELP.length) : (helpPage ? 0 : 1);
   if (helpPage) selected = null;
@@ -195,7 +196,7 @@ function uihelp(n) {
 
 // Compare (hold): on a linked device, take its correction off while held; on a device
 // that isn't linked yet, try the chosen knob while held. Let go to go back.
-function compare(on) {
+function compare(on) { if (testBusy()) return; test = null;
   guard("compare", () => {
     if (Number(on)) {
       endCompare();
@@ -205,14 +206,8 @@ function compare(on) {
       let l = linkFor(c.path), temp = false;
       if (!l) {
         if (selParam < 0) { flash = "Choose a parameter first."; lastView = ""; render(); return; }
-        const ppath = c.path + " parameters " + selParam;
-        if (blockedReason(ppath)) return;
-        const prof = c.prof;
-        const rate = draft.rate || (selCycle === CYCLE_AUTO && prof && prof.rate && prof.phaseIdx === selParam) ? prof.rate : null;
-        l = { path: c.path, paramIdx: selParam, mode: selMode, cycle: (selCycle === CYCLE_AUTO && !rate) ? 4 : selCycle, rate,
-              cand: c, correctionMs: c.upstream / (snap ? snap.SR : 48000) * 1000, lastDelta: 0 };
-        Object.assign(l,draft);
-        if(!validMenu(c,selParam)||!capture(l,c))return;
+        l = trialLink(c);
+        if (!l) return;
         temp = true;
         applyLink(l);
       } else slotFree(l);
@@ -221,6 +216,16 @@ function compare(on) {
     } else endCompare();
     lastView = ""; render();
   });
+}
+// a link to the chosen knob that isn't saved: for Hold: try and Test this
+function trialLink(c) {
+  if (blockedReason(c.path + " parameters " + selParam)) return null;
+  const prof = c.prof;
+  const rate = draft.rate || (selCycle === CYCLE_AUTO && prof && prof.rate && prof.phaseIdx === selParam) ? prof.rate : null;
+  const l = { path: c.path, paramIdx: selParam, mode: selMode, cycle: (selCycle === CYCLE_AUTO && !rate) ? 4 : selCycle, rate,
+              cand: c, correctionMs: c.upstream / (snap ? snap.SR : 48000) * 1000, lastDelta: 0 };
+  Object.assign(l, draft);
+  return validMenu(c, selParam) && capture(l, c) ? l : null;
 }
 function endCompare() {
   if (!comparing) return;
@@ -243,7 +248,7 @@ function pollTrack(force) {
     else trackApi.path = "live_set view selected_track";
     id = String(trackApi.id);
   } catch (e) {}
-  // Selecting PDC Fixer's own track to look at it mustn't change the view: keep the last other track
+  // Selecting PDC Helper's own track to look at it mustn't change the view: keep the last other track
   if (!snap) return;                                   // not until we know which track we're on
   const me = allOrder.find(c => c.id === selfId);
   if (me && selTrackId === me.trackId) selTrackId = "";
@@ -253,7 +258,7 @@ function pollTrack(force) {
 
 let entered=0, picking=false;
 function amount(v){entered=Number(v);}
-function action(i){
+function action(i){ if (testBusy()) return; test = null;
  guard("options",()=>{
   const c=selected&&allCands.find(o=>o.id===selected.id);
   if(!c||!validDevice(c))return;
@@ -332,7 +337,7 @@ function chooseRate(i){
  outlet(OUT_CYCLE,["set",0]);flash="Rate · "+menuIds[i][1];saveLinks();refresh();
 }
 
-function selparam(i) {
+function selparam(i) { if (testBusy()) return; test = null;
   if(picking){chooseRate(Number(i));return;}
   selParam=Number(i); flash=""; draft={};
   choice=selected && links.find(l=>l.path===selected.path && l.paramIdx===selParam);
@@ -344,19 +349,19 @@ function syncMenus(l){
   choice=l;selParam=l.paramIdx;selMode=l.mode;selCycle=l.cycle;
   outlet(OUT_PMENU,["set",selParam]);outlet(OUT_MODE,["set",selMode]);outlet(OUT_CYCLE,["set",selCycle+1]);
 }
-function setmode(i) {
+function setmode(i) { if (testBusy()) return; test = null;
   selMode = clampInt(i, 0, MODES.length - 1);
   const l = selected && linkFor(selected.path);
   if (l && l.mode !== selMode) { l.mode = selMode; if (l.origin === "auto") l.origin = "manual"; saveLinks(); refresh(); }
 }
-function setcycle(i) {
+function setcycle(i) { if (testBusy()) return; test = null;
   const n = clampInt(i, 0, CYCLES.length);
   draft.customMs=draft.customBeats=0; selCycle = n === 0 ? CYCLE_AUTO : n - 1;
   const l = selected && linkFor(selected.path);
   if (l) { l.customMs=l.customBeats=0; l.cycle = selCycle; if (l.origin === "auto") l.origin = "manual"; saveLinks(); refresh(); }
 }
 
-function cmd(name) {
+function cmd(name) { if (testBusy()) return; test = null;
   name = String(name);
   guard(name, () => {
     if (name === "link") {
@@ -371,7 +376,7 @@ function cmd(name) {
 }
 
 function notifydeleted() {
-  try { if (initialized) {outlet(7,["peer",Number(selfId),0]);isActive=false;endCompare();restoreAllLinks();} } catch (e) {}
+  try { if (initialized) {outlet(7,["peer",Number(selfId),0]);isActive=false;if(testBusy())quiet();endCompare();restoreAllLinks();} } catch (e) {}
   if (scanTask) scanTask.cancel();
 }
 
@@ -513,7 +518,7 @@ let routeKey="",routeCache=null,routeIssues=[],dirtyCount=0;
 function tick() {
   const tickStart=Date.now();
   try { tickInner(); }
-  catch (e) { dlog("tick error: " + e + " " + (e && e.stack)); post("PDC Fixer tick error: " + e + "\n"); }
+  catch (e) { dlog("tick error: " + e + " " + (e && e.stack)); post("PDC Helper tick error: " + e + "\n"); }
   peakTick=Math.max(peakTick,Date.now()-tickStart);
   if (Date.now() - lastLogAt > 1000) {
     lastLogAt = Date.now();
@@ -522,10 +527,11 @@ function tick() {
 }
 function tickInner() {
   if (!initialized) return;
+  testTick();
   if(!isActive)return;
   pollTrack(false); fastUpdate();
   // Compare is a hold: if the release never arrives, let go after 15 s
-  if (comparing && Date.now() - compareSince > 15000) { endCompare(); lastView = ""; render(); }
+  if (comparing && !testBusy() && Date.now() - compareSince > 15000) { endCompare(); lastView = ""; render(); }
   if (notice && Date.now() > notice.until) { notice = null; lastView = ""; render(); }
   if (Date.now() - lastSliceAt < (snap ? SLICE_EVERY_MS : FIRST_SLICE_EVERY_MS)) return;
   lastSliceAt = Date.now();
@@ -542,7 +548,7 @@ function tickInner() {
       if (DIAG_STEPS && Date.now() - s0 > slowStep.ms) slowStep = { ms: Date.now() - s0, where: where + "→" + progress };
     } while (!done && Date.now() - t0 < SLICE_MS);
   } catch (e) {
-    post("PDC Fixer scan error: " + e + (e && e.stack ? "\n" + e.stack : "") + "\n");
+    post("PDC Helper scan error: " + e + (e && e.stack ? "\n" + e.stack : "") + "\n");
     dlog("scan error at " + progress + ": " + e + " " + (e && e.stack));
     scanErr = String(e && e.message || e) + (e && e.lineNumber ? " (line " + e.lineNumber + ")" : "");
     finishing=false;snapBad=true;restoreAllLinks();sweep = null; nextSweepAt = Date.now() + SCAN_INTERVAL_MS;
@@ -558,7 +564,7 @@ function tickInner() {
     render();
   }
   if (done) {
-    sweep = null;
+    sweep = null; sweepsDone++;
     scanMs = sweepWork; sliceLongest = sweepLongest; scanSlices = sweepSlices;
     scanPeak = Math.max(scanPeak * 0.9, scanMs);
     // in a very big Set, pause longer between sweeps so reading never takes more than ~1/10 of the time
@@ -598,8 +604,8 @@ function scan() {
   if (!initialized) return;
   sweep = null;
   const t0 = Date.now();
-  try { const g = gather(); while (!g.next().done) {} scanErr = ""; progress = ""; finish(); }
-  catch (e) { post("PDC Fixer scan error: " + e + "\n"); }
+  try { const g = gather(); while (!g.next().done) {} scanErr = ""; progress = ""; finish(); sweepsDone++; }
+  catch (e) { post("PDC Helper scan error: " + e + "\n"); }
   scanMs = Date.now() - t0; sliceLongest = scanMs; scanSlices = 1;
   nextSweepAt = Date.now() + SCAN_INTERVAL_MS;
 }
@@ -619,7 +625,7 @@ function apiFor(id) {
 }
 // Never let a LiveAPI object be garbage-collected. Live keeps a collected object's path
 // watchers, and each one left behind is called (and logs an error) on every track insert or
-// delete: after a few bulk edits that stalled Live for tens of seconds, even with PDC Fixer
+// delete: after a few bulk edits that stalled Live for tens of seconds, even with PDC Helper
 // bypassed. Spare objects wait in a pool and are pointed at their next object with .id.
 let thisDev = null, finder = null, apiNew = 0;
 const freeApis = [], freeSet = new Set();
@@ -773,7 +779,7 @@ function* gather() {
       c.routeIssue=t.issue;c.upstream = u.n; c.src = u.src; c.trackName = t.name; c.trackId = t.id; all.push(c);
     });
   });
-  const others = all.filter(c => c.id !== selfId);
+  const others = all.filter(c => c.id !== selfId && !probes[c.id]);
 
   const changed=[],stable=[];
   for(const c of others){
@@ -822,7 +828,7 @@ function* gather() {
 function finish() {
   try { finishInner(); }
   catch (e) {
-    post("PDC Fixer error: " + e + (e && e.stack ? "\n" + e.stack : "") + "\n");
+    post("PDC Helper error: " + e + (e && e.stack ? "\n" + e.stack : "") + "\n");
     dlog("finish error: " + e + " " + (e && e.stack));
     restoreAllLinks();scanErr = "Error: " + String(e && e.message || e) + (e && e.lineNumber ? " (line " + e.lineNumber + ")" : "");
     snapBad = true;
@@ -914,7 +920,7 @@ function* finishSteps() {
   const earlyNow = others.filter(needsFix).map(c => c.id);
   const attnNow = others.filter(c => attention(c)).map(c => c.id);
   if (prevEarly) {
-    // only devices PDC Fixer can do something about (a plug-in with no timing knob isn't news)
+    // only devices PDC Helper can do something about (a plug-in with no timing knob isn't news)
     const fresh = others.filter(c => earlyNow.indexOf(c.id) >= 0 && prevEarly.indexOf(c.id) < 0 && (isFixed(c) || attention(c)));
     if (fresh.length) notice = noticeFor(fresh, SR, now);
     // NEW marks what changed by itself; not the device you're looking at (e.g. one you just unlinked)
@@ -969,7 +975,7 @@ function noticeFor(fresh, SR, now) {
   return { text, good: attn === 0 && fixed === fresh.length, until: now + NOTICE_MS };
 }
 
-// Another PDC Fixer that is on and comes before this one in the Set wins;
+// Another PDC Helper that is on and comes before this one in the Set wins;
 // two would add their corrections together.
 function peer(id,on){
  const key=String(id);
@@ -1451,9 +1457,10 @@ function sendPlan(x){
 }
 function applyLink(l,queue){
   l.fastStamp="";l.checkSerial=(l.checkSerial||0)+1;
- const stop=why=>{slotFree(l);l.lastDelta=0;l.note=why;l.warn="";};
+ const stop=why=>{slotFree(l);l.lastDelta=0;l.rest=0;l.note=why;l.warn="";};
  try{
   l.note="";
+  if(hold && l.did===hold)return stop("");       // off for a reading
   if(l.cand.routeIssue)return stop(l.cand.routeIssue);
   if(!queue && !num((apiCalls++,apiFor(l.cand.id).get("is_active"))))return stop("off");
   if(!l.correctionMs)return stop("");
@@ -1496,13 +1503,19 @@ function applyLink(l,queue){
    const got=linear ? target : displayOf(p,raw);
    if(!Number.isFinite(got))return stop("unreadable target");
    const err=Math.abs(got-target);
-   const note=err>(unit==="ms"?0.05:period/3600)?"partial · "+(+err.toFixed(2))+unitSym(l)+" short":"";
+   // A knob that moves in whole steps lands on the nearest one: that's corrected, with a little left over
+   // (rest, in ms: + late, - early). A knob that runs out of range, or steps so coarse that most of the
+   // latency is left, only corrects part of it.
+   const off=err>(unit==="ms"?0.05:period/3600), restMs=(got-target)*Math.sign(delta)*l.correctionMs/Math.abs(delta);
+   const inRange=target>=Math.min(low,high)-1e-6 && target<=Math.max(low,high)+1e-6;
+   const nearest=off && inRange && Math.abs(raw-cur)>1e-8 && Math.abs(restMs)<=l.correctionMs/2;
+   const note=off&&!nearest?"partial · "+(+err.toFixed(2))+unitSym(l)+" short":"";
    // Native LFO Offset targets follow host tempo by signal, so offline renders track tempo changes.
    const sync=linear && TEMPO_SYNCED.test(l.cand.cls) && !l.customMs && l.cycleBeats>0
      ? [1,(cur-lo)/(hi-lo),delta/(360*tempo)] : null;
-   x=l.plan={sync,key,at:Date.now(),pid:f.pid,mod:Math.max(-1,Math.min(1,(raw-cur)/(hi-lo))),delta:unit==="ms"?got-base:delta+got-target,note};
+   x=l.plan={sync,key,at:Date.now(),pid:f.pid,mod:Math.max(-1,Math.min(1,(raw-cur)/(hi-lo))),delta:unit==="ms"?got-base:delta+got-target,note,rest:nearest&&Math.abs(restMs)>=0.05?restMs:0};
   }
-  l.note=x.note;
+  l.note=x.note;l.rest=x.rest;
   if(Math.abs(x.mod)<1e-8){stop(x.note);return;}
   // The correction stays applied (it's right at the rate last read); the row only warns.
   l.warn=rateAutomated(l)?RATE_AUTO:"";
@@ -1659,10 +1672,12 @@ function sourceSideView(SR) {
   return { title: c.devName, sub: (links.filter(l=>l.path===c.path).length||0)+" linked · "+c.trackName, text, primary: "", show: true };
 }
 
+// what whole steps leave over, for the note beside a correction
+const restText = l => Math.abs(l.rest).toFixed(1) + " ms " + (l.rest > 0 ? "late" : "early");
 function rowView(c, SR) {
   const ms = c.upstream / SR * 1000;
   const l = representative(c.path);
-  let st, txt;
+  let st, txt, rest = "";
   if(ignoredIds[c.id]&&!l){st="off";txt="ignored";}
   else if (!c.isOn) { st = "off"; txt = "device is off"; }
   else if(c.routeIssue){st="warn";txt=c.routeIssue;}
@@ -1674,6 +1689,7 @@ function rowView(c, SR) {
   else if (l && l.note === "cycle?") { st = "warn"; txt = "set the cycle length"; }
   else if(l && l.note){st="warn";txt=l.note;}
   else if (l && l.warn && c.upstream > 0) { st = "warn"; txt = signed(l.lastDelta || 0, l) + " · rate automated"; }
+  else if (l && l.rest && c.upstream > 0) { st = "fixed"; txt = l.paramName; rest = restText(l); }
   else if (l) { st = c.upstream > 0 ? "fixed" : "intime"; txt = c.upstream > 0 ? l.paramName + " " + signed(l.lastDelta || 0, l) : "in time · linked"; }
   else if (c.upstream <= 0) { st = "intime"; txt = "in time"; }
   else if (c.prof && c.prof.kind === "compensated") { st = "intime"; txt = "in time · aligned by Live"; }
@@ -1682,7 +1698,7 @@ function rowView(c, SR) {
   else if (c.syncWhy && c.prof && c.prof.kind !== "guess") { st = "nofix"; txt = "synced · no offset control"; }
   else if (c.synced) { st = "nofix"; txt = "no timing control found"; }
   else { st = "nofix"; txt = "—"; }
-  return { t: c.trackName, d: c.devName, ms: +ms.toFixed(2), smp: c.upstream, st, txt,
+  return { t: c.trackName, d: c.devName, ms: +ms.toFixed(2), smp: c.upstream, st, txt, rest,
            sel: !!(selected && selected.path === c.path), auto: !!(l && l.origin === "auto"), nw: newAt[c.id] ? 1 : 0 };
 }
 
@@ -1698,13 +1714,14 @@ function aheadNames(c) {
 }
 
 function sideView(SR) {
-  if (otherFixer) return { title: "", sub: "", text: "Another PDC Fixer is already correcting this Set (" + otherFixer + "). This one is standing by, so corrections aren't applied twice.", primary: "" };
+  if (otherFixer) return { title: "", sub: "", text: "Another PDC Fixer or PDC Helper is already correcting this Set (" + otherFixer + "). This one is standing by, so corrections aren't applied twice.", primary: "" };
+  if (test) return testView();
   if (!selected) return { title: "", sub: "", text: flash || "Click a device in the list to get its controls: Link, Hold: bypass, Show in Live.", primary: "", legend: !flash };
   const c = allCands.find(x => x.path === selected.path);
   if (!c) return { title: selected.devName, sub: selected.trackName, text: "This device is gone.", primary: "" };
   const l = linkFor(c.path);
   const ms = fmtMs(c.upstream / SR * 1000);
-  let text, primary = "Link";
+  let text, note = "", primary = "Link";
   if (l) {
     primary = "Unlink";
     const how = l.origin === "auto" ? "Auto-linked" : l.origin === "accepted" ? "Linked (tried by ear)" : "Linked";
@@ -1712,8 +1729,9 @@ function sideView(SR) {
     if (l.note === "free") text = how + " to " + l.paramName + ". Its LFO is free-running, not synced, so there's nothing to line up.";
     else if (l.note === "cycle?") text = how + " to " + l.paramName + ", but the cycle length can't be read from the device. Choose it below.";
     else if (l.note === "off") text = "The device is off. " + how + " to " + l.paramName + ".";
-    else if (l.note === "limit") text = "PDC Fixer can correct up to " + MOD_SLOTS + " devices at once. Unlink one you don't need.";
+    else if (l.note === "limit") text = "PDC Helper can correct up to " + MOD_SLOTS + " devices at once. Unlink one you don't need.";
     else if (l.warn === RATE_AUTO && !l.note) text = "The LFO rate is automated. " + signed(l.lastDelta || 0, l) + " fits the last rate read; other rates can be off. Check by ear.";
+    else if (!l.note && l.rest && c.upstream > 0) { text = how + " to " + l.paramName + ", " + signed(l.lastDelta || 0, l) + " for " + ms + "."; note = "Nearest step, " + restText(l) + ": as close as this knob gets."; }
     else if (l.note) text = l.paramName+" · "+l.note+" · requested "+ms;
     else text = how + " to " + l.paramName + (cyc ? " · " + cyc + (l.cycle === CYCLE_AUTO ? " cycle from the device" : " cycle") : "") +
       ". " + (c.upstream > 0 ? "Modulating " + signed(l.lastDelta || 0, l) + " to cancel " + ms + "." : "Nothing with latency is ahead of it.");
@@ -1734,29 +1752,30 @@ function sideView(SR) {
   } else text = "In time: nothing with latency is ahead of it.";
   if(ignoredIds[c.id]&&!l)text="Ignored · "+ms+" upstream. Link "+(c.prof&&c.prof.phaseName||"a knob")+" or choose Enable.";
   if(c.routeIssue)text=c.routeIssue+" · check routing.";
-  if(l && MODES[l.mode].unit!=="ms" && !l.note && !l.warn && l.lastDelta && l.plan && Math.abs(l.plan.mod)>0.5)text="Large phase shift · check automation near wrap. "+text;
-  if (flash) text = flash;
+  if(l && MODES[l.mode].unit!=="ms" && !l.note && !l.warn && l.lastDelta && l.plan && Math.abs(l.plan.mod)>0.5&&(!note||l.automated))text="Large phase shift · check automation near wrap."+(note?"":" "+text);
+  if (flash) { text = flash; note = ""; }
   // Compare: hold to hear it without its correction, or to try the chosen knob before linking
   let cmp = "";
   if (isActive && !otherFixer && c.isOn && c.upstream > 0) {
     if (l && !l.missing && !l.note) cmp = "Hold: bypass";
     else if (!l && selParam >= 0 && !(c.prof && c.prof.kind === "compensated")) cmp = "Hold: try";
   }
+  if (comparing && comparing.l.path === c.path) note = "";
   if (comparing && comparing.l.path === c.path)
     text = comparing.temp ? "Trying " + (c.suggest && selParam === c.suggest.phaseIdx ? c.suggest.phaseName : "the chosen knob") + " while held. Does the wobble land on the beat now?"
                           : "Correction off while held. Let go to put it back.";
-  return { title: c.devName, sub: (links.filter(l=>l.path===c.path).length||0)+" linked · "+c.trackName, text, primary, show: true, cmp, cmpOn: !!(comparing && comparing.l.path === c.path) };
+  return { title: c.devName, sub: (links.filter(l=>l.path===c.path).length||0)+" linked · "+c.trackName, text, note, primary, show: true, canTest: canTest(c), cmp, cmpOn: !!(comparing && comparing.l.path === c.path) };
 }
 
 const HELP = [
-  {title:"0.4.0 · test build",text:"Numbers estimate latency. Applied means a command was sent. Verify the sound. Select a different parameter and Link to add a second correction. Options > Next link cycles through targets."},
+  {title:"About the numbers",text:"Early by is worked out from the latency Live reports, and applied means a correction was sent. Test this measures it, or check by ear. Select a different parameter and Link to add a second correction. Options > Next link cycles through targets."},
   {title:"Options",text:"Pick rate, then choose a division parameter. For custom timing enter a number beside Options, then Set beats or Set ms. Set period defines a full turn in knob units. Save profile remembers one link in this Set."},
   { title: "Why \"early\"?",
-    text: "A plug-in with latency makes the audio late. Live delays the other tracks so the audio lines up, but a synced LFO after the plug-in follows Live's clock, not the late audio, so its pattern runs ahead of the beat by the latency. PDC Fixer moves it back." },
+    text: "A plug-in with latency makes the audio late. Live delays the other tracks so the audio lines up, but a synced LFO after the plug-in follows Live's clock, not the late audio, so its pattern runs ahead of the beat by the latency. PDC Helper moves it back." },
   { title: "Views (menu above the list)",
     text: "Needs attention: what you can act on. Early only: synced and behind latency. Synced FX: all tempo-synced devices. Linked: saved targets. Track: the last track you selected. Latency sources: what adds the latency." },
   { title: "Using it",
-    text: "Click a row for details; double-click shows it in Live. Hold Bypass to hear a device without its correction, or Try to hear a knob before linking it. Click the summary line to see what needs attention. ↻ re-reads the whole Set." },
+    text: "Click a row for details; double-click shows it in Live. Hold Bypass to hear a device without its correction, or Try to hear a knob before linking it. Test this measures a device with test noise, before and after its correction. ↻ re-reads the whole Set." },
 ];
 function trackNameOf(id) {
   if (!id) return "";
@@ -1799,18 +1818,374 @@ function render() {
   for (let i = 0; i < rowsJ.length; i++) if (rowsJ[i] !== sentRows[i]) outlet(OUT_VIEW, ["row", i, rowsJ[i]]);
   sentRows = rowsJ;
   outlet(OUT_VIEW, ["model", head]);
-  const show = filterMode !== 3 && !helpPage && !otherFixer && !!(selected && allCands.some(x => x.path === selected.path));
+  const show = filterMode !== 3 && !helpPage && !test && !otherFixer && !!(selected && allCands.some(x => x.path === selected.path));
   if (show !== menusShown) {
     menusShown = show;
     ["pmenu", "mode", "cycle","options","amount"].forEach(v => outlet(OUT_PATCHER, ["script", show ? "show" : "hide", v]));
   }
 }
 
+// ---------------------------------------------------------------- Test this (measuring with two PDC Probes)
+// Three readings, each made of test noise sent by one probe and recorded by the other:
+//   ref  Play right before the effect, correction off: where in the beat its movement lands
+//   on   the same with the correction on: how far the correction really moves it
+//   lag  Play at the front of the track: how late the audio really gets to the effect
+// An effect only has Live's clock to go by, so it runs early by that delay, less what the correction moves
+// it. Reading the movement with nothing in between keeps other synced effects on the track out of it.
+// With the user's OK, PDC Helper loads two probes next to the effect and deletes them again afterwards, also
+// when a reading fails. Probes that are already in the Set are used instead, and moved back when it's done.
+let probes = {};            // device ids of the PDC Probes that answered
+let test = null;            // { step: ask|ref|on|lag|done, cid, ... }
+let hold = "";              // id of the device whose corrections are off for a reading
+let sweepsDone = 0;
+const testBusy = () => !!test && test.step !== "ask" && test.step !== "done";
+const TOL_MS = 0.5;
+const probeCmd = (...a) => messnamed("pdcprobe_cmd", ...a);
+const probesHere = () => allOrder.filter(c => probes[c.id]);
+
+function probe(what, id, data) {
+  id = String(id);
+  if (what === "here") { if (!probes[id]) { probes[id] = 1; guard("test", () => arrived(id)); rescanSoon(); } return; }
+  if (what !== "result" || !testBusy() || test.step === "clean" || !test.sent || id !== test.listen) return;
+  let r; try { r = JSON.parse(decodeURIComponent(String(data))); } catch (e) { r = { err: "The probe's answer couldn't be read." }; }
+  safely(() => gotReading(r));
+}
+
+function canTest(c) {
+  if (!c || !c.isOn || !c.synced || !(c.upstream > 0) || c.routeIssue || !isActive || otherFixer) return false;
+  if (c.prof && c.prof.kind === "compensated") return false;
+  const l = linkFor(c.path);
+  return !(l && l.note && !/^partial/.test(l.note));
+}
+
+const typeOf = id => num((apiCalls++, apiFor(id).get("type")));      // 1 instrument, 2 audio effect, 4 MIDI effect
+const devicesIn = cont => idsOf(apiFor(cont), "devices");
+// where the probes go for this device: { cont, before } around the effect, { front, after } at the start of its audio,
+// and for an effect in a rack { front, guard } after that rack, where a third probe stops noise from its other chains
+function planTest(c) {
+  const levels = [], re = / devices (\d+)/g;
+  let m; while ((m = re.exec(c.path))) levels.push([c.path.slice(0, m.index), Number(m[1])]);
+  let p = null; const conts = [];
+  for (let k = 0; k < levels.length; k++) {
+    const cont = String(find(levels[k][0]).id), raw = devicesIn(cont), here = raw[levels[k][1]], last = k === levels.length - 1;
+    const ids = raw.filter(id => !probes[id]), at = ids.indexOf(here);
+    if (at < 0 || last && here !== c.id) return { err: "The Set changed. Try again." };
+    if (last && typeOf(here) !== 2) return { err: "The probes can only test audio effects." };
+    if (!p && (last || typeOf(here) === 2)) {          // inside an instrument rack, audio only starts in the chain
+      let s = at; while (s > 0 && typeOf(ids[s - 1]) === 2) s--;
+      p = { front: cont, after: s ? ids[s - 1] : "", first: ids[s], guard: last ? "" : here };
+    }
+    conts.push(cont);
+    if (last) { p.cont = cont; p.before = at ? ids[at - 1] : ""; }
+  }
+  p.conts = conts;
+  // what goes quiet: everything after the Play probe up to the next place other sound joins in
+  p.quiet = p.front !== conts[0] ? "that chain is" : /^live_set master_track/.test(c.path) ? "the whole Set is" : "the track is";
+  const first = allOrder.find(x => x.id === p.first);
+  p.outside = first ? first.upstream : 0;               // latency from before the Play probe: not in the readings
+  if (c.upstream - p.outside <= 0) return { err: "Its latency comes from an instrument or another track, and the probes can only measure latency from effects ahead of it on its own track." };
+  return p;
+}
+
+// put a device right after another one ("" = first) and check that it landed there
+function placeAfter(dev, cont, anchor) {
+  const ok = ids => ids.indexOf(dev) >= 0 && ids.indexOf(dev) === (anchor ? ids.indexOf(anchor) + 1 : 0);
+  const ids = devicesIn(cont);
+  if (anchor && ids.indexOf(anchor) < 0) return false;
+  if (ok(ids)) return true;
+  const rest = ids.filter(x => x !== dev), want = anchor ? rest.indexOf(anchor) + 1 : 0;
+  for (const pos of [want, want + 1, want - 1]) {
+    if (pos < 0) continue;
+    apiCalls++; apiFor(songId).call("move_device", "id " + dev, "id " + cont, pos);
+    if (ok(devicesIn(cont))) return true;
+  }
+  return false;
+}
+// Live selects whatever it moves, which would take PDC Helper's own panel off the screen in the middle of a
+// test. Whatever was selected before a move is selected again right after it.
+function viewNow() {
+  L.path = "live_set view selected_track"; const track = String(L.id);
+  L.path = "live_set view selected_track view selected_device"; return { track, dev: String(L.id) };
+}
+function viewBack(was) {
+  try {
+    const now = was && viewNow(), real = id => id && id !== "0";
+    if (!now || now.track === was.track && now.dev === was.dev) return;
+    L.path = "live_set view";
+    if (real(was.track)) { apiCalls++; L.set("selected_track", "id", lomId(was.track)); }
+    if (real(was.dev)) { apiCalls++; L.call("select_device", "id", lomId(was.dev)); }
+  } catch (e) {}
+}
+function keepView(fn) {
+  let was = null;
+  try { was = viewNow(); } catch (e) {}
+  try { return fn(); } finally { viewBack(was); }
+}
+function homeOf(c) {
+  const m = /^(.*) devices (\d+)$/.exec(c.path), cont = String(find(m[1]).id), ids = devicesIn(cont), at = ids.indexOf(c.id);
+  return { dev: c.id, cont, at, anchor: at > 0 ? ids[at - 1] : "", track: c.trackName };
+}
+function probesHome() {
+  let all = true;
+  test.homes.slice().sort((a, b) => a.at - b.at).forEach(h => {
+    let ok = false;
+    try {
+      ok = placeAfter(h.dev, h.cont, h.anchor);
+      if (!ok) { const n = devicesIn(h.cont).filter(x => x !== h.dev).length; apiCalls++; apiFor(songId).call("move_device", "id " + h.dev, "id " + h.cont, Math.min(h.at, n)); ok = devicesIn(h.cont).indexOf(h.dev) >= 0; }
+    } catch (e) {}
+    all = all && ok;
+  });
+  return all;
+}
+
+// ---- loading and deleting probes
+// Live doesn't let a device insert a Max device, but it does load one onto the selected track when its file is
+// opened. The probe travels inside PDC Helper (the build puts it here) and is written next to it when first needed.
+let PROBE_B64 = "";
+const PROBE_FILE = "PDC Probe.amxd";      // the build adds the version
+let strays = [];            // probes that turned up after their test was given up
+let loading = null;         // { need, got, conts, known, was } from opening the file until the probes answer
+function myFolder() {
+  try { const p = String(patcher.filepath || ""), i = p.lastIndexOf("/"); return i > 0 ? p.slice(0, i + 1) : ""; } catch (e) { return ""; }
+}
+const canLoad = () => !!PROBE_B64 && !!myFolder();
+function unbase64(s) {
+  const abc = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/", out = [];
+  let bits = 0, n = 0;
+  for (let i = 0; i < s.length; i++) {
+    const v = abc.indexOf(s[i]); if (v < 0) continue;
+    bits = (bits << 6 | v) & 0xffffff; n += 6;
+    if (n >= 8) { n -= 8; out.push(bits >> n & 255); }
+  }
+  return out;
+}
+function probeFile() {
+  const path = myFolder() + PROBE_FILE, bytes = unbase64(PROBE_B64);
+  let f = new File(path, "read");
+  const there = f.isopen && f.eof === bytes.length; f.close();
+  if (there) return path;
+  f = new File(path, "write");
+  if (!f.isopen) return "";
+  for (let i = 0; i < bytes.length; i += 1024) f.writebytes(bytes.slice(i, i + 1024));
+  f.eof = f.position; f.close();
+  return path;
+}
+// Max writes "Disk:/folder/file" on a Mac and "C:/folder/file" on Windows
+function fileUrl(p) {
+  const mac = /^([^/:]+):(\/.*)$/.exec(p);
+  const full = mac && mac[1].length > 1 ? "/Volumes/" + mac[1] + mac[2] : p[0] === "/" ? p : "/" + p;
+  return "file://" + encodeURI(full).replace(/#/g, "%23").replace(/\?/g, "%3F");
+}
+function loadProbes(c, need) {
+  const file = probeFile();
+  if (!file) return false;
+  const conts = [String(c.trackId)].concat(test.plan.conts);
+  loading = { need, got: [], conts, known: conts.flatMap(devicesIn), was: null, until: Date.now() + 25000 };
+  try { loading.was = viewNow(); } catch (e) {}
+  L.path = "live_set view";
+  apiCalls += 2; L.set("selected_track", "id", lomId(c.trackId)); L.call("select_device", "id", lomId(c.id));
+  for (let i = 0; i < need; i++) messnamed("max", "launchbrowser", fileUrl(file));
+  return true;
+}
+const parentOf = id => { const v = [].concat((apiCalls++, apiFor(id).get("canonical_parent"))); return String(v[v.length - 1]); };
+// a probe has just turned up: is it one we're waiting for? Never take one the user put there
+function arrived(id) {
+  if (loading && Date.now() > loading.until) loading = null;         // given up on: from now on it's the user's own
+  if (!loading || loading.known.indexOf(id) >= 0 || loading.conts.indexOf(parentOf(id)) < 0) return;
+  const now = loading;
+  now.got.push(id);
+  if (now.got.length >= now.need) loading = null;
+  // the next tick carries on from here: the probe is still in the middle of loading
+  if (test && test.step === "load") test.loaded.push(id); else strays.push(id);
+  if (!loading && test && test.step === "load") test.was = now.was;
+}
+function removeProbe(id) {
+  try {
+    const cont = parentOf(id), at = devicesIn(cont).indexOf(id);
+    if (at >= 0) { apiCalls++; apiFor(cont).call("delete_device", at); }
+    if (devicesIn(cont).indexOf(id) >= 0) return false;
+    delete probes[id];
+    return true;
+  } catch (e) { return false; }
+}
+const removeLoaded = () => test.loaded.map(removeProbe).every(Boolean);
+
+const testCand = () => test && allCands.find(c => c.id === test.cid);
+function uitest(what) {
+  guard("test", () => {
+    what = String(what);
+    if (what === "ask") {
+      if (testBusy()) return;
+      const c = selected && allCands.find(x => x.id === selected.id);
+      if (!canTest(c)) return;
+      endCompare(); flash = "";
+      test = { step: "ask", cid: c.id, plan: planTest(c) };
+      probeCmd("hello");
+    } else if (what === "go" && test && test.step === "ask") safely(startTest);
+    else if (what === "stop" && test && test.step === "load") test.quit = true;      // they're on their way: stop when they land
+    else if (what === "stop" && testBusy() && test.step !== "clean") endTest({ text: "Test stopped." });
+    else if (what === "link" && test && test.step === "done" && test.canLink) { test = null; doLink("accepted"); }
+    else if (what === "close" && !testBusy()) test = null;
+    lastView = ""; render();
+  });
+}
+// two, and a third for an effect in a rack. Without a way to load it, two will do, but then some noise can get out
+const probesFor = plan => plan.guard && (canLoad() || probesHere().length > 2) ? 3 : 2;
+function startTest() {
+  const c = testCand(), S = apiFor(songId);
+  if (!c || !canTest(c) || !selected || selected.id !== c.id) { test = null; return; }
+  const no = why => { test.why = why; };
+  if (probesHere().length < 2 && !canLoad()) return;
+  if (!num((apiCalls++, S.get("is_playing")))) return no("Press play in Live first.");
+  if (num((apiCalls++, S.get("record_mode"))) || num((apiCalls++, S.get("session_record")))) return no("Live is recording. Stop recording first.");
+  if (num((apiCalls++, apiFor(c.trackId).get("is_frozen")))) return no("Unfreeze the track first.");
+  const plan = planTest(c);
+  if (plan.err) { test.plan = plan; return; }
+  const need = probesFor(plan), pr = probesHere().slice(0, need);
+  Object.assign(test, { plan, mine: pr.map(x => x.id), homes: pr.map(homeOf), loaded: [], quit: false, res: {},
+    aheadMs: (c.upstream - plan.outside) / snap.SR * 1000, outsideMs: plan.outside / snap.SR * 1000, linked: !!linkFor(c.path), param: selParam });
+  // before moving anything: afterwards the last sweep's paths are out of date until a new one is done
+  hold = c.id; refresh();
+  if (pr.length >= need) return placeProbes();
+  test.step = "load"; test.until = Date.now() + 15000;
+  if (!loadProbes(c, need - pr.length)) return endTest({ text: "PDC Helper couldn't write its probe file next to itself. Move PDC Helper to your User Library and try again." });
+  dlog("test step load");
+}
+function placeProbes() {
+  const plan = test.plan, c = { id: test.cid };
+  [test.play, test.listen, test.guard] = test.mine.concat(test.loaded);
+  if (!keepView(() => (!test.guard || placeAfter(test.guard, plan.front, plan.guard)) && placeAfter(test.listen, plan.cont, c.id) && placeAfter(test.play, plan.cont, plan.before))) return endTest({ text: "Live wouldn't move the probes there." });
+  toStep("ref", true);
+}
+// wait for Live to settle (and, after a move, for a complete new sweep), then read
+function toStep(step, moved) {
+  test.step = step; test.sent = false; test.mark = moved ? sweepsDone : -1; test.after = Date.now() + 900; test.until = Date.now() + 60000;
+  if (moved) rescanSoon();
+  dlog("test step " + step);
+  lastView = ""; render();
+}
+// whatever goes wrong during a test, it ends: the probes go and the correction comes back
+function safely(fn) {
+  try { fn(); } catch (e) {
+    post("PDC Helper test error: " + e + "\n");
+    if (test && test.step !== "done") endTest({ text: "Something went wrong, so the test was stopped (" + e + ")." });
+  }
+}
+function testTick() { safely(testStep); }
+function testStep() {
+  if (strays.length) { const s = strays; strays = []; keepView(() => s.forEach(removeProbe)); }
+  if (!testBusy()) return;
+  const now = Date.now();
+  if (test.step === "clean") { if (now >= test.until) finishTest(test.v); return; }
+  if (!isActive || otherFixer) return endTest({ text: "Test stopped: PDC Helper was switched off." });
+  if (test.step !== "load" && snap && sweepsDone > test.mark && !testCand()) return endTest({ text: "Test stopped: the device is gone." });
+  if (test.step === "load") {
+    if (!loading) {
+      viewBack(test.was);
+      if (test.quit) return endTest({ text: "Test stopped." });
+      return placeProbes();
+    }
+    if (now > test.until) { if (loading) viewBack(loading.was); endTest({ text: "The probes didn't load here. If they opened in another version of Live, delete them there. You can also drag \"" + PROBE_FILE + "\" (it's next to PDC Helper) onto a spare track twice, then try again." }); }
+    return;
+  }
+  if (now > test.until) return endTest({ text: test.sent ? "The probe didn't answer. Test stopped." : "The Set took too long to read. Test stopped." });
+  if (test.sent || now < test.after || sweepsDone <= test.mark) return;
+  test.sent = true; test.until = now + 25000;
+  hushProbes();
+  probeCmd("measure", lomId(test.listen), encodeURIComponent(JSON.stringify({ play: test.play, want: test.step === "on" ? test.res.ref : null, lag: test.step === "lag" ? 1 : 0 })));
+}
+function gotReading(r) {
+  dlog("test reading " + test.step + " " + JSON.stringify(r));
+  if (r.err && test.step === "lag") r = { delayMs: null };      // e.g. a fully wet reverb in between: go by what Live reports
+  if (r.err) return endTest({ text: "Couldn't measure it. " + r.err });
+  test.res[test.step] = r;
+  if (test.step === "lag") return endTest(verdict());
+  const c = testCand();
+  if (!c) return endTest({ text: "Test stopped: the device is gone." });
+  if (test.step === "ref") {
+    hold = "";
+    if (test.linked) { refresh(); return toStep("on", false); }
+    const l = selParam >= 0 ? trialLink(c) : null;
+    if (l) {
+      comparing = { l, temp: true }; compareSince = Date.now(); applyLink(l);
+      if (!l.note || /^partial/.test(l.note)) return toStep("on", false);
+    }
+  }
+  hold = ""; endCompare(); refresh();
+  if (!keepView(() => placeAfter(test.play, test.plan.front, test.plan.after))) return endTest({ text: "Live wouldn't move the probe to the front of the track." });
+  toStep("lag", true);
+}
+// what the readings say, in words
+function verdict() {
+  const { ref, on: r, lag } = test.res, given = lag.delayMs === null, off = (given ? test.aheadMs : lag.delayMs - ref.delayMs) + test.outsideMs;
+  // r.early is how much earlier the movement got than in the reference: a correction makes it negative
+  const turn = r ? r.period * r.beatMs : 1, on = r ? (off + r.early) - turn * Math.round((off + r.early) / turn) : null;
+  const way = v => Math.abs(v).toFixed(1) + " ms " + (v > 0 ? "early" : "late"), fine = v => Math.abs(v) < TOL_MS;
+  const rough = [ref, r].some(x => x && (x.spreadMs === null || x.spreadMs > 1)) ? " The readings varied, so take this as a rough result." : given ? " (Going by the latency Live reports.)" : "";
+  const l = test.linked;
+  let text, good = false, canLink = false;
+  if (on === null) { good = fine(off); text = good ? "In time already (" + Math.abs(off).toFixed(1) + " ms off). Nothing to fix." : "Confirmed: it runs " + way(off) + ", and there's no knob here to correct it with."; }
+  else if (fine(off) && !fine(on)) text = "There's no real latency ahead of it. " + (l ? "The correction makes it " + way(on) + ", so unlink it." : "This knob would make it " + way(on) + ". Don't link it.");
+  else if (fine(off)) { good = true; text = "In time already, with or without the correction."; }
+  else if (fine(on)) { good = true; canLink = !l; text = (l ? "The correction works. " : "This knob fixes it. ") + "Without it: " + way(off) + ". With it: in time (" + Math.abs(on).toFixed(1) + " ms off)."; }
+  else if (Math.abs(on) < Math.abs(off) / 2) { good = true; canLink = !l; text = "Better, but not exact. Without the correction: " + way(off) + ". With it: " + way(on) + "."; }
+  else text = (l ? "The correction doesn't fix it. " : "This knob doesn't fix it. ") + "Without it: " + way(off) + ". With it: " + way(on) + ".";
+  return { text: text + rough, good, canLink, off, on };
+}
+function endTest(v) {
+  if (!test) return;
+  dlog("test end " + JSON.stringify(v));
+  hold = ""; endCompare();
+  if (!test.play || test.step === "clean") return finishTest(v);
+  quiet();
+  Object.assign(test, { step: "clean", v, until: Date.now() + 2000 });
+  rescanSoon(); lastView = ""; render();
+}
+// Noise can still be on its way through a plug-in or a reverb when it stops. The probes that keep it in stay
+// silent, and in place, until that has died away.
+function hushProbes() { [test.listen, test.guard].forEach(id => { if (id) probeCmd("hush", lomId(id)); }); }
+function quiet() { [test.play, test.listen, test.guard].forEach(id => { if (id) probeCmd("stop", lomId(id)); }); }
+function finishTest(v) {
+  if (test.homes) keepView(() => {
+    if (!probesHome()) v.text += " The probes couldn't be moved back: please move them yourself.";
+    if (!removeLoaded()) v.text += " A probe couldn't be removed: please delete it yourself.";
+  });
+  Object.assign(test, { step: "done", text: v.text, good: !!v.good, canLink: !!v.canLink });
+  rescanSoon(); lastView = ""; render();   // the new sweep puts the corrections back
+}
+function testView() {
+  const c = testCand(), name = c ? c.devName : "Test", track = c ? c.trackName : "";
+  const v = { title: name, sub: "Test · " + track, primary: "", test: test.step, text: "" };
+  if (test.step === "ask") {
+    const n = probesHere().length;
+    v.ready = false;
+    if (test.plan.err) v.text = test.plan.err;
+    else if (n < 2 && !canLoad()) v.text = "This needs two PDC Probe devices in the Set. Add " + (n ? "one more" : "two") + " to any spare track. They stay silent there until you run a test.";
+    else {
+      v.ready = true;
+      const need = probesFor(test.plan), leak = test.plan.guard && need < 3;
+      v.text = (test.why ? test.why + " " : "") + "Send test noise through " + track + " for about 30 seconds? " +
+        (leak ? "It's mostly silent meanwhile, but you may hear noise from the rack's other chains." : "You won't hear it: " + test.plan.quiet + " silent meanwhile.") + " Don't edit or record. " +
+        (n < need ? "PDC Helper adds the PDC Probes it needs and removes them again." : "Your PDC Probes are moved there and back.");
+      v.warn = !!test.why;
+    }
+  } else if (test.step === "done") { v.text = test.text + (test.canLink ? " Click Link it to keep the correction." : test.good && test.linked ? " It's linked, so you're done." : ""); v.good = test.good; v.canLink = test.canLink; }
+  else if (test.step === "load") v.text = "Adding the PDC Probes…";
+  else if (test.step === "clean") v.text = "Finishing up…";
+  else {
+    const n = test.linked || test.param >= 0 ? 3 : 2;
+    v.text = "Step " + { ref: 1, on: 2, lag: n }[test.step] + " of " + n + ": " +
+      { ref: "reading the effect without its correction.", on: "reading it with the correction.", lag: "measuring the real latency ahead of it." }[test.step] +
+      " Just let it play. The result shows here in about " + { ref: 30, on: 20, lag: 10 }[test.step] + " seconds.";
+  }
+  return v;
+}
+
 // ---------------------------------------------------------------- helpers
 
 function guard(what, fn) {
   try { fn(); }
-  catch (e) { flash = "Error (" + what + "): " + e; post("PDC Fixer error (" + what + "): " + e + "\n"); lastView = ""; render(); }
+  catch (e) { flash = "Error (" + what + "): " + e; post("PDC Helper error (" + what + "): " + e + "\n"); lastView = ""; render(); }
 }
 function safeCount(path, child) {
   L.path = path;

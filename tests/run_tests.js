@@ -1,6 +1,6 @@
 // Mock Live set + checks for PDCFixer.js (modulation version) and a paint smoke test for PDCView.js
 const fs = require('fs');
-// Tests for PDC Fixer, run against a fake Live Set:  node tests/run_tests.js
+// Tests for PDC Helper, run against a fake Live Set:  node tests/run_tests.js
 const path = require('path');
 const SRC = path.join(__dirname, '..', 'src');
 process.argv[2] = process.argv[2] || path.join(SRC, 'PDCFixer.js');
@@ -23,7 +23,7 @@ function autoPan() {
     cont('LFO Phase', 180, 0, 360, deg), cont('LFO Offset', 0, 0, 360, deg)];
 }
 let idn = 0, paramNameReads = 0, paramListGets = 0;
-const dev = (name, cls, lat, params = [], extra = {}) => Object.assign({ id: 'D' + (++idn), name, class_name: cls, latency_in_samples: lat, latency_in_ms: lat / SR * 1000, is_active: 1, can_have_chains: 0, devices: [], chains: [], return_chains: [], parameters: params }, extra);
+const dev = (name, cls, lat, params = [], extra = {}) => Object.assign({ id: 'D' + (++idn), name, class_name: cls, type: /^Instrument|^DrumGroup/.test(cls) ? 1 : 2, latency_in_samples: lat, latency_in_ms: lat / SR * 1000, is_active: 1, can_have_chains: 0, devices: [], chains: [], return_chains: [], parameters: params }, extra);
 
 const shaperPhase = cont('Phase', 0.25, 0, 1, v => (v * 360).toFixed(1) + ' °');
 const shaperRate = enumP('Rate', ['1/16', '1/8', '1/4', '1/2', '1 bar'], 2);
@@ -85,6 +85,7 @@ function resolve(path) {
   if (path.startsWith('id ')) return byIdLookup(path.slice(3));
   const p = path.split(' '); let o = null, i = 0;
   if (path === 'live_set view selected_track') return global.selTrack || null;
+  if (path === 'live_set view selected_track view selected_device') return global.selDev || null;
   if (p[0] !== 'live_set') return null; o = set; i = 1;
   while (i < p.length) {
     const k = p[i];
@@ -99,6 +100,7 @@ function resolve(path) {
   }
   return o;
 }
+const parentOfDev = d => { let f = null; const w = c => { if (c.devices.includes(d)) f = c; c.devices.forEach(x => x.chains.concat(x.return_chains).forEach(w)); }; set.tracks.concat(set.returns, [set.master]).forEach(w); return f; };
 let writes = 0; const viewCalls = [];
 global.LiveAPI = class {
   constructor(p) { global.apiMade = (global.apiMade || 0) + 1; this._path = p === 'this_device' ? 'live_set master_track devices 0' : p; }
@@ -113,6 +115,7 @@ global.LiveAPI = class {
     if (k === 'name' && o && 'is_quantized' in o) paramNameReads++;
     if (k === 'parameters') paramListGets++;
     if (!o) return [0];
+    if (k === 'canonical_parent') return ['id', parentOfDev(o).id];
     if(k==='has_audio_output'||k==='has_audio_input')return [1];
     if (k === 'input_routing_type' || k === 'input_routing_channel') return ['{"x":{"display_name":"Ext. In"}}'];
     if (k === 'output_routing_type') return ['{"x":{"display_name":"' + (o.outTo || (o.group_track && Number(o.group_track[1])!==0 ? 'Group':'Main')) + '"}}'];
@@ -126,9 +129,11 @@ global.LiveAPI = class {
     }
     const v = o[k]; return Array.isArray(v) ? v : [v === undefined ? 0 : v];
   }
-  set(k, ...v) { if (/view$/.test(this.path)) { viewCalls.push(['set', k, ...v]); return; } resolve(this.path)[k] = v[0]; writes++; }
-  call(f, ...v) { if (/view$/.test(this.path)) { viewCalls.push([this.path, f, ...v]); return; } return [resolve(this.path).fmt(v[0])]; }
+  set(k, ...v) { if (/view$/.test(this.path)) { viewCalls.push(['set', k, ...v]); if (global.liveView && k === 'selected_track') { global.selTrack = byIdLookup(String(v[1])); global.selDev = null; } return; } resolve(this.path)[k] = v[0]; writes++; }
+  call(f, ...v) { if (f === 'delete_device') { const o = resolve(this.path), d = o.devices.splice(v[0], 1)[0]; if (global.liveView) { global.selTrack = o; global.selDev = o.devices[0] || null; } if (global.onDelete) global.onDelete(d); return; }
+    if (f === 'move_device') return [global.moveDevice(...v)]; if (/view$/.test(this.path)) { viewCalls.push([this.path, f, ...v]); if (global.liveView && f === 'select_device') global.selDev = byIdLookup(String(v[1])); return; } return [resolve(this.path).fmt(v[0])]; }
 };
+global.messnamed = () => {};
 global.Task = class { constructor(f) { this.f = f; } repeat() {} cancel() {} };
 // modulation slots: what live.modulate~ would add on top of each parameter
 const slot = {};
@@ -149,7 +154,7 @@ function hostTick(bpm) {
 }
 const modCount = p => Object.values(slot).filter(s => s.id === p.id && s.val !== 0).length;
 
-eval(src + ';globalThis.api={nativeState,rawForDisplay,get reads(){return apiCalls},get graph(){return routeCache},peer,routingName,init,scan,tick,rescanSoon,get scanSlices(){return scanSlices},get sliceLongest(){return sliceLongest},active,restore,uiselect,uiaccept,uiauto,uifilter,uisort,uihelp,uishow,compare,cmd,selparam,setmode,setcycle,anything,get rows(){return rows},get links(){return links},get allOrder(){return allOrder},rowView,isFixed,get apiNew(){return apiNew}}');
+eval(src + ';globalThis.api={nativeState,rawForDisplay,get reads(){return apiCalls},get graph(){return routeCache},peer,routingName,init,scan,tick,rescanSoon,get scanSlices(){return scanSlices},get sliceLongest(){return sliceLongest},active,restore,uiselect,uiaccept,uiauto,uifilter,uisort,uihelp,uishow,compare,cmd,selparam,setmode,setcycle,anything,get rows(){return rows},get links(){return links},get allOrder(){return allOrder},rowView,isFixed,get apiNew(){return apiNew},uitest,probe,probeBytes(b){PROBE_B64=b},get test(){return test},get filter(){return filterMode}}');
 const A = globalThis.api;
 check(A.routingName(['{"output_routing_type":{"display_name":"BenchBus","identifier":11}}'])==='BenchBus','Live 12 nested output');
 check(A.routingName(['{"input_routing_channel":{"display_name":"Pre FX","identifier":3}}'])==='Pre FX','Live 12 nested tap');
@@ -398,7 +403,7 @@ A.uifilter(); check(A.rows.every(r => r.upstream > 0), 'filter: early only');
 A.uifilter(); check(A.rows.length > 6, 'filter: all devices (' + A.rows.length + ')');
 A.uifilter(); A.uifilter();
 A.anything(); check(lastModel().side.text.indexOf('Unknown message') >= 0, 'unknown messages are reported');
-check(!A.rows.some(r => r.id === selfDev.id), 'PDC Fixer does not list itself');
+check(!A.rows.some(r => r.id === selfDev.id), 'PDC Helper does not list itself');
 check(outs.some(o => o[0] === 5 && o[1].join(' ') === 'script show pmenu'), 'menus shown when a device is selected');
 check(writes === 0, 'still no parameter writes (' + writes + ')');
 
@@ -638,6 +643,232 @@ console.log('LiveAPI objects are kept and reused, never dropped');
   cycle(); cycle(); cycle();
   check(global.apiMade === n1, 'repeated inserts and deletes make no new objects (' + (n1 - n0) + ' the first time, then ' + (global.apiMade - n1) + ')');
   check(Math.abs(off() - before) < 0.01, 'Auto Pan correction unchanged after the edits (' + off().toFixed(2) + ')');
+}
+console.log('whole-step knobs: corrected, with what is left over');
+{
+  const deg = v => Math.round(v) + ' °', ph = cont('L1 Phase', 180, 0, 360, deg), lim = dev('Lim', 'Limiter', 480);
+  const pump = Object.assign(dev('Pump W', 'PluginDevice', 0), { parameters: [ph] });
+  const tr = { id: 'TWS', name: 'Steps', group_track: ['id', 0], sends: [0], devices: [lim, pump] }; set.tracks.push(tr);
+  set.tempo = 120; A.active(1); if (A.filter !== 0) A.uifilter(0); A.scan(); A.scan();
+  const at = () => A.rows.findIndex(r => r.devName === 'Pump W'), row = () => lastModel().rows[at()], side = () => lastModel().side;
+  A.uiselect(at()); A.selparam(0); A.setmode(3); A.setcycle(5); A.cmd('link'); A.scan();
+  const l = A.links.find(x => x.did === pump.id), show = () => row().st + ' | ' + row().txt + ' | ' + row().rest;
+  check(l && Math.round(eff(ph)) === 178, 'a 1 bar cycle moves it 1.8° -> 2° (' + eff(ph).toFixed(2) + ')');
+  check(row().st === 'fixed' && row().rest === '1.1 ms late' && A.isFixed(A.rows[at()]), 'counts as corrected, 1.1 ms late: ' + show());
+  check(/^Linked .*to L1 Phase, −2\.0° for 10\.0 ms\.$/.test(side().text) && /Nearest step, 1\.1 ms late/.test(side().note) && side().cmp === 'Hold: bypass', 'the panel explains it: ' + side().text + ' ' + side().note);
+  ph.value = 0; A.scan(); A.scan(); check(row().rest === '1.1 ms late' && /^Linked/.test(side().text), 'wrapping past 0° says the same: ' + side().text);
+  ph.automation_state = 1; A.scan(); A.scan(); check(/^Large phase shift · check automation near wrap\.$/.test(side().text) && /Nearest step/.test(side().note), 'and warns about the wrap only when the knob is automated'); ph.automation_state = 0; ph.value = 180; A.scan(); A.scan();
+  set.tempo = 97; for (let i = 0; i < 2; i++) A.scan(); check(row().st === 'fixed' && row().rest === '3.1 ms early', 'at 97 BPM the nearest step is 1°: ' + show());
+  set.tempo = 400 / 3; for (let i = 0; i < 2; i++) A.scan(); check(row().st === 'fixed' && !row().rest && /L1 Phase −2/.test(row().txt), 'where steps fit exactly there is no note: ' + show());
+  set.tempo = 120; lim.latency_in_samples = 120; for (let i = 0; i < 2; i++) A.scan(); check(row().st === 'warn' && !row().rest, 'too small for one step: nothing is applied, so it is not green: ' + show());
+  lim.latency_in_samples = 480; ph.fmt = v => Math.round(v / 45) * 45 + ' °'; l.plan = null; for (let i = 0; i < 2; i++) A.scan(); check(row().st === 'warn', 'nor when the steps are far too coarse: ' + show());
+  set.tracks.splice(set.tracks.indexOf(tr), 1); for (let i = 0; i < 2; i++) A.scan();
+}
+console.log('Test this: measuring with two probes');
+{
+  let skew = 0; const realNow = Date.now; Date.now = () => realNow() + skew;
+  const P1 = dev('PDC Probe', 'MxDeviceAudioEffect', 0), P2 = dev('PDC Probe', 'MxDeviceAudioEffect', 0), idle = dev('Utility', 'StereoGain', 0);
+  const ap = dev('Auto Pan T', 'AutoPan2', 0, autoPan()), offP = ap.parameters[6], off = () => eff(offP);
+  const pad = { id: 'TLD', name: 'Lead', group_track: ['id', 0], sends: [0], devices: [dev('Synth', 'InstrumentVector', 0), dev('Gullfoss', 'PluginDevice', 2281), ap] };
+  const apN = dev('Auto Pan N', 'AutoPan2', 0, autoPan()), rackN = dev('RackN', 'AudioEffectGroupDevice', 0, [], { can_have_chains: 1, chains: [{ name: 'A', devices: [dev('EQ', 'Eq8', 0), apN] }, { name: 'B', devices: [dev('Sat', 'Saturator', 0)] }] });
+  const nest = { id: 'TNS', name: 'Nest', group_track: ['id', 0], sends: [0], devices: [dev('Lim', 'Limiter', 480), rackN] };
+  set.tracks.push(pad, nest);
+  const spare = { id: 'TSP', name: 'Spare', group_track: ['id', 0], sends: [0], devices: [P1, idle, P2] };
+  set.tracks.push(spare);
+  const conts = () => set.tracks.concat(set.returns, [set.master]).flatMap(t => { const o = [t]; const w = ds => ds.forEach(d => d.chains.concat(d.return_chains).forEach(c => { o.push(c); w(c.devices); })); w(t.devices); return o; });
+  const homeOf = d => conts().find(c => c.devices.includes(d));
+  let jumps = 0, moves = 0, refuse = null, before = true;    // before: Live counts the target place with the device still in its old spot
+  global.moveDevice = (d, t, pos) => {
+    d = byIdLookup(String(d).slice(3)); t = byIdLookup(String(t).slice(3));
+    if (refuse && refuse(d, t)) return;
+    const from = homeOf(d), at = from.devices.indexOf(d); moves++;
+    if (before && from === t && pos > at) pos--;
+    from.devices.splice(at, 1); t.devices.splice(pos, 0, d);
+    if (global.liveView) { global.selTrack = t; global.selDev = d; jumps++; }      // Live selects what it moves
+  };
+  let seen = [], answer = null, silent = false;
+  // where noise could get out: every way from the Play probe to the end of the track must pass a hushed probe, from
+  // the moment it starts until 1.5 s after it stops
+  const hushed = {}, noisy = { by: '', end: 0, runs: 0, bad: [] };
+  const quietBy = ds => ds.some(d => (hushed[d.id] || 0) > Date.now() && d.isOn !== false || d.chains.length && d.chains.every(c => quietBy(c.devices)));
+  const watch = why => {
+    if (!noisy.last || !noisy.by && Date.now() - noisy.end > 1500) return;
+    const play = noisy.last, t = conts().find(c => c.devices.includes(play)); if (!t) { if (Date.now() - noisy.end < 1500) noisy.bad.push('gone ' + why); return; }
+    let ds = t.devices.slice(t.devices.indexOf(play) + 1), here = t, ok = quietBy(ds);
+    while (!ok && !here.id) { const up = conts().find(c => c.devices.some(d => d.chains.includes(here))); if (!up) break; ds = up.devices.slice(up.devices.findIndex(d => d.chains.includes(here)) + 1); ok = quietBy(ds); here = up; }
+    if (!ok) noisy.bad.push(why);
+  };
+  const target = { d: ap, knob: offP, msPerTurn: 250, self: 0 };     // self: reported latency that isn't real, ms
+  const lat = d => d.latency_in_samples + Math.max(0, ...d.chains.map(c => c.devices.reduce((m, x) => m + lat(x), 0)));
+  global.messnamed = (to, what, id, arg) => {
+    if (to !== 'pdcprobe_cmd') return;
+    if (what === 'hello') { [P1, P2].forEach(p => { if (homeOf(p)) A.probe('here', p.id); }); return; }
+    if (what === 'hush') { hushed[id] = Date.now() + 70000; return; }
+    if (what === 'stop') { seen.push('stop'); if (String(id) === noisy.by) { noisy.by = ''; noisy.end = Date.now(); } if (hushed[id]) hushed[id] = Date.now() + 2500; return; }
+    if (what !== 'measure' || silent) return;
+    const o = JSON.parse(decodeURIComponent(arg)), play = byIdLookup(String(o.play)), listen = byIdLookup(String(id));
+    const c = homeOf(listen), i = c.devices.indexOf(target.d);
+    const front = homeOf(play), k = front.devices.indexOf(play);
+    let top = target.d, n = 0; if (front !== c) top = front.devices.find(d => JSON.stringify(d).includes('"' + target.d.id + '"'));
+    for (let j = k + 1; j < front.devices.indexOf(top); j++) n += lat(front.devices[j]);
+    if (front !== c) for (let j = 0; j < i; j++) n += lat(c.devices[j]);
+    let turn = (target.knob.value - eff(target.knob)) / (target.knob.max - target.knob.min); turn -= Math.floor(turn);
+    const corr = turn * target.msPerTurn, late = n / SR * 1000;
+    noisy.by = String(o.play); noisy.last = play; noisy.runs++; watch(o.lag ? 'lag' : o.want ? 'check' : 'ref');
+    noisy.by = ''; noisy.end = Date.now();
+    seen.push({ step: o.lag ? 'lag' : o.want ? 'check' : 'ref', after: c.devices[i + 1] === listen, playAt: k, inPlay: front.name, corr: +corr.toFixed(2), late: +late.toFixed(2) });
+    A.probe('result', id, encodeURIComponent(JSON.stringify(answer || { delayMs: o.lag ? late - target.self : late, at: 0, spreadMs: 0.01, period: target.msPerTurn / 500, beatMs: 500, early: o.want ? -corr : undefined })));
+  };
+  const spin = (ms = 40000) => { const end = Date.now() + ms; while (Date.now() < end && A.test && !['ask', 'done'].includes(A.test.step)) { skew += 30; A.tick(); watch(A.test && A.test.step); } };
+  const settle = () => { for (let i = 0; i < 2; i++) A.scan(); };
+  const side = () => lastModel().side;
+  const parked = () => spare.devices[0] === P1 && spare.devices[1] === idle && spare.devices[2] === P2 && spare.devices.length === 3;
+  const pick = n => { A.uiselect(A.rows.findIndex(r => r.devName === n)); };
+  const padBefore = pad.devices.slice(), idleTrack = set.tracks[0];
+  A.active(1); if (A.filter !== 0) A.uifilter(0);
+  ap.parameters[2].value = 2; ap.parameters[3].value = 15; set.tempo = 120; set.is_playing = 1;
+  A.probe('here', P1.id); A.probe('here', P2.id); settle();
+  check(!A.rows.some(r => r.devName === 'PDC Probe'), 'the probes are not listed as effects');
+  pick('Auto Pan T');
+  check(side().canTest === true, 'Test this is offered on a late effect');
+  const want = off(); moves = 0;
+  A.uitest('ask');
+  check(side().test === 'ask' && side().ready && /noise through Lead/.test(side().text) && moves === 0, 'asks first and moves nothing');
+  A.uitest('close'); check(!A.test && moves === 0, 'Cancel moves nothing');
+  set.is_playing = 0; A.uitest('ask'); A.uitest('go');
+  check(A.test.step === 'ask' && /Press play/.test(side().text) && moves === 0, 'asks for playback first');
+  set.is_playing = 1; set.session_record = 1; A.uitest('go');
+  check(A.test.step === 'ask' && /recording/.test(side().text) && moves === 0, 'refuses while Live is recording'); set.session_record = 0;
+  for (const mode of [true, false]) {
+    before = mode; seen = []; if (!A.test) { pick('Auto Pan T'); A.uitest('ask'); } else if (A.test.step === 'done') { A.uitest('close'); A.uitest('ask'); }
+    A.uitest('go'); A.uiselect(0); A.cmd('unlink'); spin();
+    const s = seen.filter(x => x.step);
+    check(s.length === 3 && s.every(x => x.after), 'three readings, the Listen probe right after the effect every time');
+    check(s[0].step === 'ref' && s[0].late === 0 && s[0].corr === 0, 'reference: nothing between Play and the effect, correction off');
+    check(s[1].step === 'check' && s[1].late === 0 && Math.abs(s[1].corr - 47.52) < 0.05, 'then the same with the correction on (' + s[1].corr + ' ms)');
+    check(s[2].step === 'lag' && s[2].late === 47.52 && s[2].playAt === 1, 'then the delay from the front of the track, after the instrument (' + s[2].late + ' ms)');
+    check(side().test === 'done' && side().good && /47\.5 ms early.*in time/.test(side().text), 'result: ' + side().text);
+    check(parked() && pad.devices.every((d, i) => d === padBefore[i]) && pad.devices.length === padBefore.length, 'both probes back where they were');
+    settle(); check(Math.abs(off() - want) < 0.05 && !!A.links.find(l => l.did === ap.id), 'the correction is back on and clicks during the test did nothing');
+  }
+  target.self = 47.52; A.uitest('close'); A.uitest('ask'); A.uitest('go'); spin();
+  check(!side().good && /no real latency.*unlink/.test(side().text), 'latency Live reports but that is not there: ' + side().text); target.self = 0;
+  A.uitest('close'); A.uitest('ask'); A.uitest('go'); skew += 1000; for (let i = 0; i < 3; i++) A.tick(); A.uitest('stop');
+  check(A.test.step === 'clean' && !parked() && /Finishing/.test(side().text), 'Stop keeps the silent probes in place for a moment'); A.uitest('stop'); A.uitest('close'); check(A.test && A.test.step === 'clean', 'and clicking again does not cut that short'); spin();
+  check(parked() && /stopped/.test(side().text) && seen.includes('stop'), 'Stop puts the probes back'); settle();
+  check(Math.abs(off() - want) < 0.05, 'and the correction returns');
+  answer = { err: 'No synced movement found here.' }; A.uitest('close'); A.uitest('ask'); A.uitest('go'); spin();
+  check(parked() && /No synced movement/.test(side().text), 'a failed reading is explained and tidied up'); answer = null;
+  silent = true; A.uitest('close'); A.uitest('ask'); A.uitest('go'); spin(90000);
+  check(parked() && /didn't answer/.test(side().text), 'a silent probe times out'); silent = false;
+  A.uitest('close'); A.uitest('ask'); A.uitest('go'); skew += 300; A.tick(); A.active(0); spin();
+  check(parked() && A.test.step === 'done', 'switching the device off mid-test tidies up'); A.active(1); settle();
+  // the panel stays in view: Live's jump to the moved probe is undone every time, also after Stop and a failed move
+  { const oldSel = global.selTrack, me = set.master.devices[0]; global.liveView = true; global.selTrack = set.master; global.selDev = me;
+    const inView = () => global.selTrack === set.master && global.selDev === me;
+    A.uitest('close'); pick('Auto Pan T'); A.uitest('ask'); jumps = 0; A.uitest('go');
+    check(jumps > 0 && inView(), 'your view stays where it was when the probes move in');
+    check(/^Step 1 of 3/.test(side().text) && /Just let it play/.test(side().text), 'and it says how far along it is: ' + side().text);
+    const steps = {}; { const end = Date.now() + 40000; while (Date.now() < end && !['ask', 'done'].includes(A.test.step)) { skew += 30; A.tick(); steps[A.test.step] = (steps[A.test.step] !== false) && inView(); } }
+    check(steps.ref && steps.on && steps.lag && steps.done && parked(), 'through every step and at the result');
+    check(/linked, so you're done/.test(side().text), 'the result says what to do next: ' + side().text);
+    A.uitest('close'); A.uitest('ask'); A.uitest('go'); global.selTrack = idleTrack; global.selDev = idleTrack.devices[0] || null; A.uitest('stop'); spin();
+    check(global.selTrack === idleTrack && global.selDev === (idleTrack.devices[0] || null) && parked(), 'if you look elsewhere during the test, it leaves you there');
+    global.liveView = false; global.selTrack = oldSel; global.selDev = null; settle(); }
+  refuse = (d, t) => t === pad; A.uitest('close'); pick('Auto Pan T'); A.uitest('ask'); A.uitest('go'); spin();
+  check(parked() && /wouldn't move/.test(side().text), 'Live refusing the move is reported'); refuse = null;
+  A.uitest('close'); settle(); check(Math.abs(off() - want) < 0.05, 'correction still right afterwards');
+  // a guess that isn't linked: tries the knob, offers to link it
+  const sh = set.tracks.find(t => t.name === 'Drums').devices.find(d => d.name === 'Shaper Plug');
+  if (sh) {
+    A.links.filter(l => l.did === sh.id).forEach(() => { pick('Shaper Plug'); A.cmd('unlink'); }); settle(); pick('Shaper Plug');
+    target.d = sh; target.knob = shaperPhase;
+    const cyc = { 0: 125, 1: 250, 2: 500, 3: 1000, 4: 2000 }[shaperRate.value]; target.msPerTurn = cyc;
+    const n0 = A.links.length; seen = [];
+    if (side().canTest) {
+      A.uitest('ask'); A.uitest('go'); spin();
+      check(A.links.length === n0 && side().canLink && /Click Link it to keep/.test(side().text) && eff(shaperPhase) === shaperPhase.value, 'an unlinked guess is tried, not linked: ' + side().text);
+      check(parked(), 'probes parked again');
+      A.uitest('link'); check(A.links.length === n0 + 1, 'Link it links the tested knob');
+    } else check(false, 'Test this offered on the guess');
+  }
+  target.d = apN; target.knob = apN.parameters[6]; target.msPerTurn = 250; seen = []; A.uitest('close'); settle(); pick('RackN › A › Auto Pan N'); A.uitest('ask');
+  check(/other chains/.test(side().text), 'inside a rack, with only two probes and no way to load a third, it warns about the other chains'); { const b = noisy.bad.length; check(b === 0 && noisy.runs > 15, 'so far no noise got out, in ' + noisy.runs + ' readings ' + noisy.bad.slice(0, 3)); } A.uitest('go'); spin();
+  { const s = seen.filter(x => x.step); check(s.length === 3 && s[0].late === 0 && s[2].inPlay === 'Nest' && s[2].playAt === 0 && s[2].late === 10 && s[1].corr === 10 && side().good && parked(), 'inside a rack: Play goes to the front of the track · ' + side().text); }
+  check(noisy.bad.length > 0 && noisy.bad.every(x => x === 'lag' || x === 'clean'), 'there the last reading is the only one that can leak (' + [...new Set(noisy.bad)] + ')'); noisy.bad = []; noisy.runs = 0; noisy.last = null;
+  // no probes in the Set: it loads its own, and removes them again
+  {
+    const files = {}, opened = []; let late = [], drop = 0, asStray = false;
+    global.File = class { constructor(n, m) { this.n = n; this.m = m; this.isopen = m === 'read' ? n in files : !global.readOnly; if (m === 'write' && this.isopen) files[n] = []; this.position = 0; this.eof = this.isopen ? files[n].length : 0; }
+      writebytes(b) { files[this.n].push(...b); this.position += b.length; } close() {} };
+    global.patcher = { filepath: 'My Disk:/Dev #1/PDC Helper.amxd' };
+    const land = () => { const d = dev('PDC Probe', 'MxDeviceAudioEffect', 0), t = global.selTrack; t.devices.splice(t.devices.indexOf(global.selDev) + 1, 0, d); global.selDev = d; A.probe('here', d.id); return d; };
+    const oldMsg = global.messnamed;
+    global.messnamed = (to, ...a) => { if (to === 'max') { opened.push(a[1]); if (drop) { drop--; return; } late.push(land); return; } return oldMsg(to, ...a); };
+    const tickLoad = () => { const l = late; late = []; l.forEach(f => f()); };
+    const spin2 = () => { const end = Date.now() + 60000; while (Date.now() < end && !['ask', 'done'].includes(A.test.step)) { skew += 30; tickLoad(); A.tick(); watch(A.test && A.test.step); } };
+    const probesLeft = () => conts().flatMap(c => c.devices).filter(d => d.name === 'PDC Probe').length;
+    const me = set.master.devices[0], oldSel = global.selTrack; spare.devices = [idle]; settle(); A.probeBytes('QUJDRA==');
+    global.liveView = true; global.selTrack = set.master; global.selDev = me;
+    const same = (t, b) => t.devices.length === b.length && t.devices.every((d, i) => d === b[i]);
+    target.d = ap; target.knob = offP; target.msPerTurn = 250; seen = []; pick('Auto Pan T'); A.uitest('ask');
+    check(side().ready && /adds the PDC Probes it needs and removes/.test(side().text) && !opened.length, 'with no probes it offers to add its own: ' + side().text);
+    A.uitest('go'); check(opened.length === 2 && opened[0] === 'file:///Volumes/My%20Disk/Dev%20%231/PDC%20Probe.amxd', 'opens its probe file twice: ' + opened[0]);
+    check(String.fromCharCode(...files['My Disk:/Dev #1/PDC Probe.amxd']) === 'ABCD', 'after writing it next to itself');
+    spin2(); check(side().good && seen.filter(x => x.step).length === 3 && seen.filter(x => x.step).every(x => x.after) && seen.filter(x => x.step)[2].late === 47.52, 'runs the whole test with them: ' + side().text);
+    check(probesLeft() === 0 && same(pad, padBefore), 'and leaves no probes behind');
+    check(global.selTrack === set.master && global.selDev === me, 'with your view where it was'); settle();
+    check(Math.abs(off() - want) < 0.05, 'and the correction still on');
+    A.uitest('close'); target.d = apN; target.knob = apN.parameters[6]; seen = []; pick('RackN › A › Auto Pan N'); const rb = rackN.chains[0].devices.slice(), nb = nest.devices.slice(); A.uitest('ask'); check(/You won't hear it/.test(side().text), 'in a rack it can keep the noise in too'); opened.length = 0; A.uitest('go'); check(opened.length === 3, 'with a third probe'); spin2();
+    check(side().good && probesLeft() === 0 && same(rackN.chains[0], rb) && same(nest, nb), 'the same inside a rack: ' + side().text); settle();
+    target.d = ap; target.knob = offP; A.uitest('close'); pick('Auto Pan T'); A.uitest('ask'); A.uitest('go'); A.uitest('stop'); spin2();
+    check(/stopped/.test(side().text) && probesLeft() === 0, 'Stop while they load removes them as they land'); settle();
+    answer = { err: 'No synced movement found here.' }; A.uitest('close'); A.uitest('ask'); A.uitest('go'); spin2(); check(probesLeft() === 0 && /No synced/.test(side().text), 'a failed reading removes them too'); answer = null; settle();
+    drop = 1; A.uitest('close'); A.uitest('ask'); A.uitest('go'); spin2(); check(/didn't load here/.test(side().text) && probesLeft() === 0, 'if one never loads, it says so and removes the other: ' + side().text);
+    global.selTrack = pad; global.selDev = ap; land(); A.tick(); check(probesLeft() === 0, 'and removes it if it turns up late');
+    { skew += 30000; global.selTrack = pad; global.selDev = ap; const own = land(); A.tick(); check(pad.devices.includes(own), 'but a probe you add yourself later is left alone'); pad.devices.splice(pad.devices.indexOf(own), 1); }
+    global.selTrack = set.master; global.selDev = me; settle();
+    A.uitest('close'); pad.is_frozen = 1; opened.length = 0; pick('Auto Pan T'); A.uitest('ask'); A.uitest('go'); check(A.test.step === 'ask' && /Unfreeze/.test(side().text) && !opened.length, 'a frozen track is refused before anything is loaded'); pad.is_frozen = 0;
+    { const realPost = global.post; let said = ''; global.post = s => { said += s; }; A.uitest('close'); A.uitest('ask'); A.uitest('go'); const mn = global.messnamed; global.messnamed = (to, what, ...a) => { if (what === 'measure') throw Error('boom'); return mn(to, what, ...a); }; spin2(); global.messnamed = mn; global.post = realPost;
+      check(/Something went wrong/.test(side().text) && /boom/.test(said) && probesLeft() === 0, 'an unexpected error ends the test and removes the probes'); settle(); check(Math.abs(off() - want) < 0.05, 'with the correction back on'); }
+    // every other place Live lets an audio effect sit
+    {
+      const runs0 = noisy.runs, bad0 = noisy.bad;
+      const mk = (where, build, path) => { const d = dev('Auto Pan ' + where, 'AutoPan2', 0, autoPan()), lim = dev('Lim', 'Limiter', 480); return { where, d, ...build(d, lim) }; };
+      const syn = () => dev('Synth', 'InstrumentVector', 0), util = () => dev('Utility', 'StereoGain', 0);
+      const rack = (cls, chains, ret) => dev('Rack', cls, 0, [], { can_have_chains: 1, chains: chains.map((ds, i) => ({ name: 'Ch' + i, devices: ds })), return_chains: (ret || []).map(ds => ({ name: 'Ret', devices: ds })) });
+      const track = (name, devices, x = {}) => { const t = { id: 'TX' + name, name, group_track: ['id', 0], sends: [0], devices, ...x }; return t; };
+      const cases = [
+        mk('rack in rack', (d, l) => ({ t: track('Deep', [rack('AudioEffectGroupDevice', [[rack('AudioEffectGroupDevice', [[l, d], [util()]])], [util()]])]), quiet: /the track is silent/, need: 3 })),
+        mk('drum pad', (d, l) => ({ t: track('Drum', [rack('DrumGroupDevice', [[syn(), l, d], [syn()]])]), quiet: /that chain is silent/, need: 2 })),
+        mk('rack on a drum pad', (d, l) => ({ t: track('DrumR', [rack('DrumGroupDevice', [[syn(), rack('AudioEffectGroupDevice', [[l, d], [util()]])], [syn()]])]), quiet: /that chain is silent/, need: 3 })),
+        mk('drum rack return', (d, l) => ({ t: track('DrumRet', [rack('DrumGroupDevice', [[syn()]], [[l, d]])]), quiet: /that chain is silent/, need: 2 })),
+        mk('group track', (d, l) => ({ t: track('Grp', [l, d], { is_foldable: 1 }), quiet: /the track is silent/, need: 2 })),
+        mk('return track', (d, l) => ({ t: track('Ret', [l, d]), ret: true, quiet: /the track is silent/, need: 2 })),
+        mk('Main', (d, l) => ({ add: [l, d], quiet: /the whole Set is silent/, need: 2 })),
+      ];
+      for (const k of cases) {
+        const list = k.ret ? set.returns : set.tracks, old = set.master.devices.slice(), snap0 = () => JSON.stringify(conts().map(c => c.devices.map(d => d.id)));
+        if (k.add) set.master.devices.push(...k.add); else list.push(k.t); settle(); const before0 = snap0();
+        target.d = k.d; target.knob = k.d.parameters[6]; target.msPerTurn = 250; k.d.parameters[2].value = 2; k.d.parameters[3].value = 15; settle();
+        noisy.bad = []; noisy.last = null; noisy.runs = 0; opened.length = 0; A.uitest('close'); pick(A.rows.map(r => r.devName).find(n => n.endsWith('Auto Pan ' + k.where)) || ''); A.uitest('ask'); const asked = side().text; A.uitest('go'); spin2(); const said = side().text;
+        check(side().good && (k.add ? /57\.5 ms early.*in time/ : /10\.0 ms early.*in time/).test(said) && opened.length === k.need && probesLeft() === 0 && snap0() === before0 && !noisy.bad.length && noisy.runs === 3 && k.quiet.test(asked), k.where + ': measured, silent, and left as it was · ' + (k.quiet.test(asked) ? '' : asked + ' ') + said + ' ' + [...new Set(noisy.bad)]);
+        A.uitest('close'); if (k.add) set.master.devices = old; else list.splice(list.indexOf(k.t), 1); settle();
+      }
+      target.d = ap; target.knob = offP; noisy.bad = bad0; noisy.runs = runs0; noisy.last = null;
+    }
+    // probes you parked yourself are never deleted: one of yours plus one of its own
+    spare.devices = [P1, idle]; A.probe('here', P1.id); settle(); A.uitest('close'); opened.length = 0; pick('Auto Pan T'); A.uitest('ask'); A.uitest('go'); spin2();
+    check(opened.length === 1 && side().good && probesLeft() === 1 && spare.devices[0] === P1 && same(pad, padBefore), 'your own parked probe is used and put back, only the added one is deleted');
+    spare.devices = [idle]; settle(); global.readOnly = true; for (const k in files) delete files[k]; A.uitest('close'); A.uitest('ask'); A.uitest('go');
+    check(/couldn't write/.test(side().text) && probesLeft() === 0, 'a folder it cannot write to is explained'); global.readOnly = false;
+    check(noisy.bad.length === 0 && noisy.runs >= 8, 'and no noise got out in any of these ' + noisy.runs + ' readings ' + [...new Set(noisy.bad)]);
+    A.uitest('close'); A.probeBytes(''); global.liveView = false; global.selTrack = oldSel; global.selDev = null; global.messnamed = oldMsg; delete global.patcher; spare.devices = [P1, idle, P2]; A.probe('here', P1.id); A.probe('here', P2.id); settle();
+  }
+  // only one probe left: explain, move nothing
+  spare.devices.pop(); settle(); pick('Auto Pan T'); moves = 0; A.uitest('ask'); A.uitest('go');
+  check(moves === 0 && !side().ready && /one more/.test(side().text), 'with one probe it says to add another'); A.uitest('close');
+  [spare, pad, nest].forEach(t => set.tracks.splice(set.tracks.indexOf(t), 1)); settle(); Date.now = realNow;
 }
 console.log('pacing: calm when nothing changes, quick when something does');
 {

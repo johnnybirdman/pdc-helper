@@ -1,6 +1,15 @@
 # Changelog
 
-All notable changes to PDC Fixer. Newest first. Version numbers follow MAJOR.MINOR.PATCH; while the version is below 1.0, PDC Fixer is still early and things may change between releases.
+All notable changes to PDC Helper (called PDC Fixer up to 0.4.2). Newest first. Version numbers follow MAJOR.MINOR.PATCH; while the version is below 1.0, PDC Helper is still early and things may change between releases.
+
+## 0.5.0 (2026-12-21)
+
+* **New name: PDC Helper.** It’s the same device, now that it also measures. Delete PDC Fixer from a Set before you add PDC Helper, and make any manual links again.
+* **Test this.** Measures a device with test noise and tells you how early it runs without the correction and with it. It takes about 30 seconds. PDC Helper adds the probes it needs by itself and removes them afterwards. The noise stays inside the track, so you don’t hear it. In tests with 10 ms of latency, it measured Auto Pan at 10.0 ms early without the correction and 0.0 ms off with it.
+* It works on effects that change the level or the filtering in time with the beat. Pitch effects such as Shifter can’t be measured.
+* **Corrected to the nearest step.** A knob that only moves in whole steps used to show red (“partial”) even when it was as close as it could get. It now counts as corrected, with what’s left over in purple (“1.1 ms late”). Red still means most of the latency is left.
+* The “Large phase shift” warning no longer hides the text about the nearest step, unless the control is automated.
+* Tested in Live 12.4.17 and the Live 13 beta on a Mac. Not yet tried on Windows.
 
 ## 0.4.2 (2026-12-21)
 

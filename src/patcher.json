@@ -2518,15 +2518,15 @@
           "items": [
             "Delay ms +",
             ",",
-            "Delay ms \u2212",
+            "Delay ms −",
             ",",
-            "Phase \u00b0 +",
+            "Phase ° +",
             ",",
-            "Phase \u00b0 \u2212",
+            "Phase ° −",
             ",",
             "Phase % +",
             ",",
-            "Phase % \u2212"
+            "Phase % −"
           ],
           "varname": "mode",
           "rounded": 3.0,
@@ -6468,6 +6468,42 @@
             1160,
             2862,
             95,
+            20
+          ]
+        }
+      },
+      {
+        "box": {
+          "id": "prx",
+          "text": "r pdcprobe_res",
+          "maxclass": "newobj",
+          "numinlets": 0,
+          "numoutlets": 1,
+          "outlettype": [
+            ""
+          ],
+          "patching_rect": [
+            1150,
+            760,
+            185,
+            20
+          ]
+        }
+      },
+      {
+        "box": {
+          "id": "prp",
+          "text": "prepend probe",
+          "maxclass": "newobj",
+          "numinlets": 1,
+          "numoutlets": 1,
+          "outlettype": [
+            ""
+          ],
+          "patching_rect": [
+            1350,
+            820,
+            185,
             20
           ]
         }
@@ -13442,6 +13478,30 @@
           ],
           "destination": [
             "mm31",
+            0
+          ]
+        }
+      },
+      {
+        "patchline": {
+          "source": [
+            "prx",
+            0
+          ],
+          "destination": [
+            "prp",
+            0
+          ]
+        }
+      },
+      {
+        "patchline": {
+          "source": [
+            "prp",
+            0
+          ],
+          "destination": [
+            "js",
             0
           ]
         }
