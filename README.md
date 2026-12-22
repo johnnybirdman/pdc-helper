@@ -30,7 +30,7 @@ Select an effect that’s behind latency, press play in Live, and click **Test t
 * It measures effects that change the level or the filtering in time with the beat, on audio. It can’t measure pitch effects such as Shifter, or latency that comes from an instrument or another track.
 * If you have several versions of Live, keep only the one you’re testing in open. The probe then loads there. If it opens in another one anyway, the panel tells you what to do.
 * Adding and removing the probes can show up in Live’s undo history.
-* Test this was tried in Live 12.4.17 and the Live 13 beta, both on a Mac. It hasn’t been tried on Windows yet.
+* Test this was tried in Live 12.4.17 and the Live 13 beta (13.0b32), both on a Mac. It hasn’t been tried on Windows yet.
 
 ## What works well
 
@@ -75,7 +75,7 @@ If an effect can’t be corrected:
 * **Offset automation near 0°.** Automating the linked offset itself works, but a jump to just above 0° can lose the correction briefly.
 * Up to 32 corrected devices per Set. Use unique track names. Press ↻ after big changes to the Set.
 
-Tested on macOS with Live 12.4.17 and the Live 13 beta. Windows reports are welcome.
+Tested on macOS with Live 12.4.17 and the Live 13 beta (13.0b32). Windows reports are welcome.
 
 ## License
 
