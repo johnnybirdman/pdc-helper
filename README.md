@@ -39,6 +39,32 @@ Select an effect that’s behind latency, press play in Live, and click **Test t
 * Groups, nested racks, buses, sends, Pre FX and Post FX taps and “Audio To” another track are followed.
 * Large Sets: tested up to 500 tracks without making Live lag.
 
+## Which effects to watch
+
+An effect only needs correcting if it’s synced to the tempo and sits after something that adds latency. **Early only** in the menu lists the ones in your Set.
+
+**Corrected automatically:** Auto Pan, Auto Filter and Shifter.
+
+**Can run early, but can’t be corrected.** They have no control that shifts their timing, so they show in grey:
+
+* Phaser-Flanger, Auto Shift and Corpus: their synced LFOs.
+* Echo: its modulation LFO only. The echoes themselves are fine.
+* Roar: its synced LFOs.
+* Spectral Time: its synced retrigger.
+* Beat Repeat: it follows the song position directly.
+
+A knob called Phase on some of these only sets how far apart the left and right sides are, not when the movement happens.
+
+**Nothing to do:** the Max for Live LFO, Shaper and Envelope Follower (Live already lines them up), and anything that isn’t synced.
+
+**Third-party plug-ins:** watch volume shapers, trance gates, and synced filters and tremolos. If one gives Live a phase or offset control, PDC Helper may be able to correct it, and **Test this** will tell you. If not, it can only show that it’s early.
+
+If an effect can’t be corrected:
+
+1. Put it before the plug-in that adds the latency, if the sound allows.
+2. Turn off lookahead, or use a low-latency mode, on the plug-in ahead of it.
+3. Turn off its own LFO and move the same control with the Max for Live LFO device, which Live keeps in time.
+
 ## Limits
 
 * **Plug-ins.** PDC Helper can only move a plug-in that exposes a phase or offset control to Live. Some keep their own clock and expose nothing, so they can’t be corrected this way. A phase control that moves in whole degrees gets the nearest step, so it can be off by up to half a step (about 2 ms on a one-bar cycle at 150 BPM). A plug-in’s phase also doesn’t follow tempo changes during an export.
